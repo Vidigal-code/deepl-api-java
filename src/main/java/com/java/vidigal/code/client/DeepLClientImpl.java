@@ -48,6 +48,7 @@ import java.util.concurrent.atomic.AtomicReference;
  *     transient failures (retryable HTTP statuses or network errors), not after rejected requests.</li>
  *     <li>Monitoring statistics for operational insights.</li>
  * </ul>
+ * <p>
  * It uses {@link HttpClient} for HTTP communication, Jackson for JSON processing, and SLF4J for logging.
  * Implements {@link Closeable} for graceful resource cleanup.
  * </p>

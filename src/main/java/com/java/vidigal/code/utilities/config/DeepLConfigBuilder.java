@@ -184,7 +184,6 @@ public class DeepLConfigBuilder {
      *     <li>Track instances: false</li>
      *     <li>Retry strategy: {@link ExponentialBackoffStrategy} with initial delay 1,000ms, multiplier 2.0, max delay 30,000ms</li>
      * </ul>
-     * </p>
      *
      * @since 1.0
      */
@@ -222,7 +221,6 @@ public class DeepLConfigBuilder {
      *     .retryStrategy(new ExponentialBackoffStrategy(500, 1.5, 10_000))
      *     .build();
      * }</pre>
-     * </p>
      *
      * @param retryStrategy The retry strategy to use; must not be null.
      * @return This builder instance for method chaining.
@@ -246,7 +244,6 @@ public class DeepLConfigBuilder {
      *     <li>Free API: {@code https://api-free.deepl.com/v2/translate}</li>
      *     <li>Pro API: {@code https://api.deepl.com/v2/translate}</li>
      * </ul>
-     * </p>
      * <p>
      * Example:
      * <pre>{@code
@@ -254,7 +251,6 @@ public class DeepLConfigBuilder {
      *     .apiUrl("https://api.deepl.com/v2/translate")
      *     .build();
      * }</pre>
-     * </p>
      *
      * @param apiUrl The API URL; must be an absolute {@code http} or {@code https} URL.
      * @return This builder instance for method chaining.
@@ -295,7 +291,6 @@ public class DeepLConfigBuilder {
      *     .authKey("your-auth-key")
      *     .build();
      * }</pre>
-     * </p>
      *
      * @param authKey The authentication key; must not be null or blank.
      * @return This builder instance for method chaining.
@@ -462,7 +457,6 @@ public class DeepLConfigBuilder {
      *     .enablePersistentCache(true, "/path/to/cache.db")
      *     .build();
      * }</pre>
-     * </p>
      *
      * @param persistentCacheEnabled {@code true} to enable persistent caching; {@code false} to disable.
      * @param persistentCachePath    The file path for persistent cache storage; must not be null or blank if enabled.
@@ -579,7 +573,6 @@ public class DeepLConfigBuilder {
      *     .authKey("your-auth-key")
      *     .build();
      * }</pre>
-     * </p>
      *
      * @return A new {@link DeepLConfig} instance with the current configuration.
      * @throws IllegalArgumentException if required configuration values (e.g., {@code apiUrl}, {@code authKey}) are not set.

@@ -109,26 +109,18 @@ The library is organized into modular packages, each handling specific functiona
 
 ### Maven Dependencies
 
-Add the following to your `pom.xml`:
+The library is published on Maven Central. Add it to your `pom.xml`:
 
 ```xml
-<dependencies>
-  <dependency>
-    <groupId>com.fasterxml.jackson.core</groupId>
-    <artifactId>jackson-databind</artifactId>
-    <version>2.23.0</version>
-  </dependency>
-  <dependency>
-    <groupId>org.slf4j</groupId>
-    <artifactId>slf4j-api</artifactId>
-    <version>2.0.20</version>
-  </dependency>
-</dependencies>
+<dependency>
+  <groupId>io.github.vidigal-code</groupId>
+  <artifactId>deepl-api-java</artifactId>
+  <version>1.0.0</version>
+</dependency>
 ```
 
-The complete build, including the test dependencies (JUnit, Mockito) and the JaCoCo coverage report,
-is defined in [`pom.xml`](pom.xml). The library only depends on the SLF4J API: add the SLF4J binding
-of your choice (Logback, Log4j 2, `slf4j-simple`, ...) to see its logs.
+Jackson and the SLF4J API come in transitively. The library ships no logging backend or
+configuration: add the SLF4J binding of your choice (Logback, Log4j 2, `slf4j-simple`, ...) to see its logs.
 
 ### DeepL API Key
 
@@ -245,6 +237,17 @@ The library includes a comprehensive test suite under `src/test/java/com/java/vi
   ```
 
 - **Live example**: `DeepLPluginExample` calls the real API using the `DEEPL_AUTH_KEY` environment variable.
+
+## Releasing
+
+Releases are automated by the [`Release`](.github/workflows/release.yml) workflow:
+
+1. Set the new version in `pom.xml` (and in the dependency snippet above) and push to `main`.
+2. Push a matching tag: `git tag v1.2.3 && git push origin v1.2.3`.
+
+The workflow runs the tests, signs the artifacts, publishes them to Maven Central and creates the
+GitHub release. It needs the repository secrets `CENTRAL_USERNAME`, `CENTRAL_PASSWORD` (a Central
+Portal user token) and `GPG_PRIVATE_KEY`.
 
 ## Configuration Options
 

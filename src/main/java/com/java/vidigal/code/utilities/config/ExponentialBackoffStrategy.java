@@ -13,7 +13,6 @@ package com.java.vidigal.code.utilities.config;
  * ExponentialBackoffStrategy strategy = new ExponentialBackoffStrategy(100, 2.0, 10000);
  * long delay = strategy.getNextDelay(3); // Returns 400 ms (100 * 2.0^(3-1))
  * }</pre>
- * </p>
  *
  * @author Vidigal
  */

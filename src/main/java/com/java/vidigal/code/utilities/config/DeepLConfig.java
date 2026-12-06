@@ -115,7 +115,6 @@ public class DeepLConfig {
      *     .enableCache(true)
      *     .build();
      * }</pre>
-     * </p>
      *
      * @param builder The builder containing configuration values.
      * @throws IllegalArgumentException if validation fails (e.g., null or empty auth key, invalid timeouts).
@@ -151,7 +150,6 @@ public class DeepLConfig {
      *     .authKey("your-auth-key")
      *     .build();
      * }</pre>
-     * </p>
      *
      * @return A new {@link DeepLConfigBuilder} instance.
      * @see DeepLConfigBuilder
@@ -170,7 +168,6 @@ public class DeepLConfig {
      *     <li>Environment variables (e.g., {@code DEEPL_API_URL=https://api.deepl.com})</li>
      *     <li>Default values from a new {@link DeepLConfigBuilder}</li>
      * </ol>
-     * </p>
      * <p>
      * Supported configuration keys:
      * <ul>
@@ -190,7 +187,6 @@ public class DeepLConfig {
      *     <li>{@code deepl.cleanup.interval.millis}: Cache cleanup interval in milliseconds</li>
      *     <li>{@code deepl.track.instances}: Track client instances (true/false)</li>
      * </ul>
-     * </p>
      * <p>
      * Example:
      * <pre>{@code
@@ -199,7 +195,6 @@ public class DeepLConfig {
      * System.setProperty("deepl.auth.key", "your-auth-key");
      * DeepLConfig config = DeepLConfig.fromProperties();
      * }</pre>
-     * </p>
      *
      * @return A configured {@link DeepLConfig} instance.
      * @throws IllegalArgumentException if required properties are missing or invalid.

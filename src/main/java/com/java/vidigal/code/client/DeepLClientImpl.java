@@ -1,5 +1,6 @@
 package com.java.vidigal.code.client;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.java.vidigal.code.exception.DeepLApiException;
 import com.java.vidigal.code.exception.DeepLException;
@@ -7,7 +8,6 @@ import com.java.vidigal.code.request.TranslationRequest;
 import com.java.vidigal.code.request.TranslationResponse;
 import com.java.vidigal.code.utilities.cache.TranslationCache;
 import com.java.vidigal.code.utilities.config.DeepLConfig;
-import com.java.vidigal.code.utilities.config.RetryStrategy;
 import com.java.vidigal.code.utilities.ratelimit.TokenBucketRateLimiter;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
@@ -19,13 +19,19 @@ import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.nio.charset.StandardCharsets;
-import java.nio.file.Files;
-import java.nio.file.Path;
+import java.time.Clock;
 import java.time.Duration;
+import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Set;
-import java.util.concurrent.*;
+import java.util.concurrent.CompletableFuture;
+import java.util.concurrent.CompletionException;
+import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.RejectedExecutionException;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
@@ -37,8 +43,9 @@ import java.util.concurrent.atomic.AtomicReference;
  * <ul>
  *     <li>Caching via {@link TranslationCache} for improved performance.</li>
  *     <li>Rate limiting with {@link TokenBucketRateLimiter} to respect API quotas.</li>
- *     <li>Retry logic for transient failures using exponential backoff.</li>
- *     <li>Circuit breaker pattern to prevent cascading failures.</li>
+ *     <li>Retry logic for transient failures using the configured backoff strategy.</li>
+ *     <li>Circuit breaker pattern to prevent cascading failures: it opens after consecutive
+ *     transient failures (retryable HTTP statuses or network errors), not after rejected requests.</li>
  *     <li>Monitoring statistics for operational insights.</li>
  * </ul>
  * It uses {@link HttpClient} for HTTP communication, Jackson for JSON processing, and SLF4J for logging.
@@ -52,21 +59,38 @@ public class DeepLClientImpl implements DeepLClient, Closeable {
     private static final Logger logger = LoggerFactory.getLogger(DeepLClientImpl.class);
     private static final Set<DeepLClientImpl> INSTANCES = ConcurrentHashMap.newKeySet();
     private static final AtomicBoolean SHUTDOWN_HOOK_REGISTERED = new AtomicBoolean(false);
-    private static final String ASYNC_TRANSLATION_FAILED = "Async translation failed";
+
+    private static final int HTTP_OK = 200;
+    private static final Set<Integer> RETRYABLE_STATUS_CODES = Set.of(429, 500, 502, 503, 504);
+    private static final String AUTH_SCHEME = "DeepL-Auth-Key ";
+    private static final String JSON_CONTENT_TYPE = "application/json";
+    private static final String HTTP_ERROR_PREFIX = "HTTP_";
+    private static final String CLIENT_CLOSED = "Client is closed";
+    private static final int MAX_CACHE_ENTRIES = 1000;
+    private static final int CIRCUIT_FAILURE_THRESHOLD = 5;
+    private static final Duration CIRCUIT_RESET_TIMEOUT = Duration.ofSeconds(30);
+    private static final long EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS = 60;
+    private static final double NANOS_PER_MILLI = 1_000_000.0;
+
     private final HttpClient httpClient;
+    private final boolean ownsHttpClient;
     private final ObjectMapper objectMapper;
     private final TokenBucketRateLimiter rateLimiter;
-    private final ExecutorService virtualThreadExecutor;
+    private final ExecutorService virtualThreadExecutor = Executors.newVirtualThreadPerTaskExecutor();
+    private final CircuitBreaker circuitBreaker = new CircuitBreaker(CIRCUIT_FAILURE_THRESHOLD, CIRCUIT_RESET_TIMEOUT);
     private final AtomicLong successCount = new AtomicLong();
     private final AtomicLong failureCount = new AtomicLong();
     private final AtomicLong totalLatencyNanos = new AtomicLong();
     private final Map<String, AtomicLong> errorTypeCounts = new ConcurrentHashMap<>();
-    private final CircuitBreaker circuitBreaker;
-    private final AtomicReference<DeepLConfig> config = new AtomicReference<>();
-    private TranslationCache cache;
+    private final AtomicBoolean closed = new AtomicBoolean(false);
+    private final AtomicReference<DeepLConfig> config;
+    private final AtomicReference<TranslationCache> cache;
 
     /**
      * Constructs a client with the specified configuration.
+     * <p>
+     * The client creates and owns its {@link HttpClient}, which is released by {@link #close()}.
+     * </p>
      * <p>
      * <strong>Warning:</strong> If {@link DeepLConfig#isTrackInstances()} is enabled, instances are
      * tracked in a static collection, which may cause memory leaks in managed environments (e.g., Spring,
@@ -78,14 +102,14 @@ public class DeepLClientImpl implements DeepLClient, Closeable {
      * @throws IllegalArgumentException if config is null
      */
     public DeepLClientImpl(DeepLConfig config) {
-        this(config, HttpClient.newBuilder()
-                .version(HttpClient.Version.HTTP_2)
-                .connectTimeout(Duration.ofMillis(config.getConnectionTimeout()))
-                .build(), new ObjectMapper());
+        this(requireConfig(config), newHttpClient(config), new ObjectMapper(), true);
     }
 
     /**
-     * Constructs a client with injected dependencies for testing.
+     * Constructs a client with injected dependencies.
+     * <p>
+     * The caller keeps ownership of {@code httpClient}: it is not closed by {@link #close()}.
+     * </p>
      * <p>
      * <strong>Warning:</strong> If {@link DeepLConfig#isTrackInstances()} is enabled, instances are
      * tracked in a static collection, which may cause memory leaks in managed environments (e.g., Spring,
@@ -99,306 +123,240 @@ public class DeepLClientImpl implements DeepLClient, Closeable {
      * @throws IllegalArgumentException if config is null
      */
     public DeepLClientImpl(DeepLConfig config, HttpClient httpClient, ObjectMapper objectMapper) {
-        if (config == null) {
-            throw new IllegalArgumentException("Configuration cannot be null");
-        }
-        this.config.set(config);
+        this(requireConfig(config), httpClient, objectMapper, false);
+    }
+
+    private DeepLClientImpl(DeepLConfig config, HttpClient httpClient, ObjectMapper objectMapper, boolean ownsHttpClient) {
+        this.config = new AtomicReference<>(config);
         this.httpClient = httpClient;
+        this.ownsHttpClient = ownsHttpClient;
         this.objectMapper = objectMapper;
         this.rateLimiter = new TokenBucketRateLimiter(
                 config.getMaxRequestsPerSecond(),
                 config.getRateLimitCooldown(),
                 config.isCacheEnabled()
         );
-        this.cache = config.isCacheEnabled() ? new TranslationCache(
-                config.getCacheTtlMillis(),
-                1000,
-                config.isPersistentCacheEnabled(),
-                config.getPersistentCachePath()
-        ) : null;
-        this.virtualThreadExecutor = Executors.newVirtualThreadPerTaskExecutor();
-        this.circuitBreaker = new CircuitBreaker(5, Duration.ofSeconds(30));
+        this.cache = new AtomicReference<>(config.isCacheEnabled() ? newCache(config) : null);
         if (config.isTrackInstances()) {
             INSTANCES.add(this);
+            if (config.isClosedThreadAuto()) {
+                registerShutdownHook();
+            }
         }
-        if (config.isClosedThreadAuto() && config.isTrackInstances()) {
-            registerShutdownHook();
+    }
+
+    private static DeepLConfig requireConfig(DeepLConfig config) {
+        if (config == null) {
+            throw new IllegalArgumentException("Configuration cannot be null");
         }
+        return config;
+    }
+
+    private static HttpClient newHttpClient(DeepLConfig config) {
+        return HttpClient.newBuilder()
+                .version(HttpClient.Version.HTTP_2)
+                .connectTimeout(Duration.ofMillis(config.getConnectionTimeout()))
+                .build();
+    }
+
+    private static TranslationCache newCache(DeepLConfig config) {
+        return new TranslationCache(
+                config.getCacheTtlMillis(),
+                MAX_CACHE_ENTRIES,
+                config.isPersistentCacheEnabled(),
+                config.getPersistentCachePath(),
+                config.getCleanupIntervalMillis(),
+                Clock.systemUTC()
+        );
     }
 
     /**
      * Reloads the client configuration dynamically.
      * <p>
-     * Updates rate limiter and cache settings atomically. Creates a new cache if enabled,
-     * or clears and removes it if disabled.
+     * Applies the new API URL, authentication key, socket timeout, retry and rate limiter settings
+     * to subsequent requests. Creates a cache if caching was enabled, or clears and removes the
+     * existing one (including its persistent file) if caching was disabled. An existing cache keeps
+     * the settings it was created with, and the connection timeout is fixed at construction time.
      * </p>
      *
      * @param newConfig the new configuration, must not be null
      * @throws IllegalArgumentException if newConfig is null
      */
-    public void reloadConfig(DeepLConfig newConfig) throws DeepLException {
-        if (newConfig == null) {
-            logger.error("New configuration cannot be null");
-            throw new IllegalArgumentException("New configuration cannot be null");
-        }
-        synchronized (this) {
-            this.config.set(newConfig);
-            this.rateLimiter.update(newConfig.getMaxRequestsPerSecond(), newConfig.getRateLimitCooldown());
-            if (newConfig.isCacheEnabled() && this.cache == null) {
-                this.cache = new TranslationCache(
-                        newConfig.getCacheTtlMillis(),
-                        1000,
-                        newConfig.isPersistentCacheEnabled(),
-                        newConfig.getPersistentCachePath()
-                );
-            } else if (!newConfig.isCacheEnabled() && this.cache != null) {
-                if (newConfig.isPersistentCacheEnabled()) {
-                    try {
-                        Files.deleteIfExists(Path.of(newConfig.getPersistentCachePath()));
-                    } catch (IOException e) {
-                        logger.error("Failed to delete persistent cache file", e);
-                        throw new DeepLException("Failed to delete persistent cache", e);
-                    }
-                }
-                this.cache.clear();
-                this.cache = null;
-            }
+    public synchronized void reloadConfig(DeepLConfig newConfig) {
+        config.set(requireConfig(newConfig));
+        rateLimiter.update(newConfig.getMaxRequestsPerSecond(), newConfig.getRateLimitCooldown());
+        TranslationCache current = cache.get();
+        if (newConfig.isCacheEnabled() && current == null) {
+            cache.set(newCache(newConfig));
+        } else if (!newConfig.isCacheEnabled() && current != null) {
+            cache.set(null);
+            current.clear();
+            current.close();
         }
     }
 
     @Override
-    public TranslationResponse translate(TranslationRequest request) throws Exception {
+    public TranslationResponse translate(TranslationRequest request) throws DeepLException {
+        if (closed.get()) {
+            throw new DeepLException(CLIENT_CLOSED);
+        }
+        TranslationCache activeCache = cache.get();
+        TranslationResponse cached = activeCache == null ? null
+                : activeCache.get(request.getTextSegments(), request.getTargetLang(), request.getSourceLang());
+        if (cached != null) {
+            return cached;
+        }
         if (circuitBreaker.isOpen()) {
-            logger.error("Circuit breaker is open, rejecting request");
             throw new DeepLException("Service temporarily unavailable");
         }
+        long startNanos = System.nanoTime();
         try {
-            if (config.get().isCacheEnabled()) {
-                TranslationResponse cached = cache.get(
-                        String.join("", request.getTextSegments()),
-                        request.getTargetLang(),
-                        request.getSourceLang()
-                );
-                if (cached != null) {
-                    logger.debug("Cache hit for request: {}", request.getTargetLang());
-                    circuitBreaker.recordSuccess();
-                    return cached;
-                }
-            }
-            TranslationResponse response = executeWithRetry(() -> {
-                rateLimiter.acquire();
-                return sendRequest(request);
-            });
+            TranslationResponse response = requestTranslation(request, config.get());
             circuitBreaker.recordSuccess();
+            successCount.incrementAndGet();
+            if (activeCache != null) {
+                activeCache.put(request.getTextSegments(), request.getTargetLang(), request.getSourceLang(), response);
+            }
             return response;
-        } catch (InterruptedException e) {
-            logger.error("Translation interrupted", e);
-            Thread.currentThread().interrupt();
-            circuitBreaker.recordFailure();
-            failureCount.incrementAndGet();
-            incrementErrorCount("InterruptedException");
-            throw new DeepLException("Translation interrupted", e);
         } catch (DeepLException e) {
-            logger.error("Translation failed", e);
-            circuitBreaker.recordFailure();
+            if (isRetryable(e)) {
+                // Only failures that point at an unhealthy service count; a rejected request does not.
+                circuitBreaker.recordFailure();
+            }
             failureCount.incrementAndGet();
-            incrementErrorCount(e.getClass().getSimpleName());
             throw e;
+        } finally {
+            totalLatencyNanos.addAndGet(System.nanoTime() - startNanos);
         }
     }
 
+    /**
+     * {@inheritDoc}
+     * <p>
+     * Runs {@link #translate(TranslationRequest)} on a virtual thread. A failed translation completes
+     * the future exceptionally with the {@link DeepLException} as its cause.
+     * </p>
+     */
     @Override
     public CompletableFuture<TranslationResponse> translateAsync(TranslationRequest request) {
-        if (circuitBreaker.isOpen()) {
-            logger.error("Circuit breaker is open, rejecting async request");
-            return CompletableFuture.failedFuture(new DeepLException("Service temporarily unavailable"));
-        }
-        if (config.get().isCacheEnabled()) {
-            TranslationResponse cached = cache.get(
-                    String.join("", request.getTextSegments()),
-                    request.getTargetLang(),
-                    request.getSourceLang()
-            );
-            if (cached != null) {
-                logger.debug("Async cache hit for request: {}", request.getTargetLang());
-                circuitBreaker.recordSuccess();
-                return CompletableFuture.completedFuture(cached);
-            }
-        }
-        return executeWithAsyncRetry(request, 0);
-    }
-
-    /**
-     * Sends an HTTP request to the DeepL API and processes the response.
-     *
-     * @param request the translation request
-     * @return the translation response
-     * @throws Exception if the request fails due to network or API issues
-     */
-    private TranslationResponse sendRequest(TranslationRequest request) throws Exception {
-        long startTime = System.nanoTime();
         try {
-            String jsonBody = objectMapper.writeValueAsString(request);
-            HttpRequest httpRequest = HttpRequest.newBuilder()
-                    .uri(URI.create(config.get().getApiUrl()))
-                    .header("Authorization", "DeepL-Auth-Key " + config.get().getAuthKey())
-                    .header("Content-Type", "application/json")
-                    .timeout(Duration.ofMillis(config.get().getSocketTimeout()))
-                    .POST(HttpRequest.BodyPublishers.ofString(jsonBody, StandardCharsets.UTF_8))
-                    .build();
-            HttpResponse<String> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
-            if (response.statusCode() != 200) {
-                String errorType = "HTTP_" + response.statusCode();
-                incrementErrorCount(errorType);
-                logger.error("DeepL API request failed with status: {}", response.statusCode());
-                throw new DeepLApiException("DeepL API request failed with status: " + response.statusCode(), response.statusCode());
-            }
-            TranslationResponse translationResponse = objectMapper.readValue(response.body(), TranslationResponse.class);
-            if (config.get().isCacheEnabled()) {
-                cache.put(
-                        String.join("", request.getTextSegments()),
-                        request.getTargetLang(),
-                        request.getSourceLang(),
-                        translationResponse
-                );
-            }
-            successCount.incrementAndGet();
-            totalLatencyNanos.addAndGet(System.nanoTime() - startTime);
-            return translationResponse;
-        } catch (Exception e) {
-            incrementErrorCount(e.getClass().getSimpleName());
-            logger.error("Failed to send translation request", e);
-            totalLatencyNanos.addAndGet(System.nanoTime() - startTime);
-            throw e;
-        }
-    }
-
-    /**
-     * Executes a supplier with retry logic for transient failures.
-     *
-     * @param supplier the operation to execute
-     * @param <T>      the return type
-     * @return the result of the operation
-     * @throws Exception if all retries fail or a non-retryable error occurs
-     */
-    private <T> T executeWithRetry(SupplierWithException<T> supplier) throws Exception {
-        if (!config.get().isRetryEnabled()) {
-            return supplier.get();
-        }
-        int attempts = 0;
-        Exception lastException = null;
-        Set<Integer> retryableStatusCodes = Set.of(429, 500, 502, 503);
-        RetryStrategy retryStrategy = config.get().getRetryStrategy();
-        while (attempts <= config.get().getMaxRetries()) {
-            try {
-                return supplier.get();
-            } catch (DeepLApiException e) {
-                if (!retryableStatusCodes.contains(e.getStatusCode())) {
-                    logger.error("Non-retryable API error: {}", e.getStatusCode());
-                    throw e;
-                }
-                lastException = e;
-            } catch (IOException e) {
-                lastException = e;
-                logger.error("IO error during request", e);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                logger.error("Retry execution interrupted", e);
-                throw new DeepLException("Retry execution interrupted", e);
-            } catch (Exception e) {
-                logger.error("Non-retryable error", e);
-                throw e;
-            }
-            attempts++;
-            if (attempts <= config.get().getMaxRetries()) {
-                long backoff = retryStrategy.getNextDelay(attempts);
-                logger.warn("Retry attempt {}/{} after {}ms", attempts, config.get().getMaxRetries(), backoff);
-                Thread.sleep(backoff);
-            }
-        }
-        if (lastException != null) {
-            logger.error("All retries failed", lastException);
-            circuitBreaker.recordFailure();
-            failureCount.incrementAndGet();
-            incrementErrorCount(lastException.getClass().getSimpleName());
-            throw lastException;
-        }
-        throw new DeepLException("Retry execution failed");
-    }
-
-    /**
-     * Executes an asynchronous translation with retry logic for transient failures.
-     * <p>
-     * Retries up to the configured maximum for HTTP status codes (429, 500, 502, 503) or IO exceptions,
-     * using exponential backoff with delayed execution.
-     * </p>
-     *
-     * @param request the translation request
-     * @param attempt the current attempt number (0-based)
-     * @return a {@link CompletableFuture} containing the translation response
-     */
-    private CompletableFuture<TranslationResponse> executeWithAsyncRetry(TranslationRequest request, int attempt) {
-        if (!config.get().isRetryEnabled() || attempt > config.get().getMaxRetries()) {
             return CompletableFuture.supplyAsync(() -> {
                 try {
-                    rateLimiter.acquire();
-                    return sendRequest(request);
-                } catch (InterruptedException e) {
-                    Thread.currentThread().interrupt();
-                    throw new CompletionException(new DeepLException(ASYNC_TRANSLATION_FAILED, e));
-                } catch (Exception e) {
-                    throw new CompletionException(new DeepLException(ASYNC_TRANSLATION_FAILED, e));
+                    return translate(request);
+                } catch (DeepLException e) {
+                    throw new CompletionException(e);
                 }
-            }, virtualThreadExecutor).thenApply(response -> {
-                circuitBreaker.recordSuccess();
-                return response;
-            }).exceptionallyCompose(throwable -> {
-                circuitBreaker.recordFailure();
-                failureCount.incrementAndGet();
-                incrementErrorCount(throwable.getCause().getClass().getSimpleName());
-                logger.error(ASYNC_TRANSLATION_FAILED, throwable);
-                return CompletableFuture.failedFuture(new DeepLException(ASYNC_TRANSLATION_FAILED, throwable.getCause()));
-            });
+            }, virtualThreadExecutor);
+        } catch (RejectedExecutionException e) {
+            return CompletableFuture.failedFuture(new DeepLException(CLIENT_CLOSED, e));
         }
+    }
 
-        Set<Integer> retryableStatusCodes = Set.of(429, 500, 502, 503);
-        RetryStrategy retryStrategy = config.get().getRetryStrategy();
+    /**
+     * Sends the request to the API, retrying transient failures, and parses the response.
+     *
+     * @param request the translation request
+     * @param current the configuration snapshot used for the whole operation
+     * @return the translation response
+     * @throws DeepLException if the request cannot be serialized, all attempts fail, or the response is invalid
+     */
+    private TranslationResponse requestTranslation(TranslationRequest request, DeepLConfig current) throws DeepLException {
+        String requestBody;
+        try {
+            requestBody = objectMapper.writeValueAsString(request);
+        } catch (JsonProcessingException e) {
+            throw failure(new DeepLException("Failed to serialize translation request", e));
+        }
+        String responseBody = sendWithRetry(requestBody, current);
+        try {
+            return objectMapper.readValue(responseBody, TranslationResponse.class);
+        } catch (JsonProcessingException e) {
+            throw failure(new DeepLException("Failed to parse DeepL API response", e));
+        }
+    }
 
-        return CompletableFuture.supplyAsync(() -> {
+    /**
+     * Sends the request, retrying retryable HTTP statuses and I/O failures with the configured backoff.
+     *
+     * @param requestBody the serialized request
+     * @param current     the configuration snapshot
+     * @return the body of the successful response
+     * @throws DeepLException if a non-retryable error occurs or all attempts fail
+     */
+    private String sendWithRetry(String requestBody, DeepLConfig current) throws DeepLException {
+        int maxAttempts = current.isRetryEnabled() ? current.getMaxRetries() + 1 : 1;
+        int attempt = 1;
+        while (true) {
             try {
-                rateLimiter.acquire();
-                return sendRequest(request);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                throw new CompletionException(new DeepLException("Async retry execution interrupted", e));
-            } catch (Exception e) {
-                if (e instanceof DeepLApiException apiEx && !retryableStatusCodes.contains(apiEx.getStatusCode())) {
-                    logger.error("Non-retryable API error: {}", apiEx.getStatusCode());
-                    throw new CompletionException(new DeepLException("Non-retryable API error: " + apiEx.getStatusCode(), e));
-                } else if (!(e instanceof IOException)) {
-                    logger.error("Non-retryable error: {}", e);
-                    throw new CompletionException(new DeepLException("Non-retryable error", e));
+                return send(requestBody, current);
+            } catch (DeepLException e) {
+                if (attempt >= maxAttempts || !isRetryable(e)) {
+                    throw e;
                 }
-                logger.error("Retry execution failed", e);
-                throw new CompletionException(e);
+                long backoffMillis = current.getRetryStrategy().getNextDelay(attempt);
+                logger.warn("Attempt {}/{} failed ({}), retrying in {}ms", attempt, maxAttempts, e.getMessage(), backoffMillis);
+                pause(backoffMillis);
+                attempt++;
             }
-        }, virtualThreadExecutor).thenApply(response -> {
-            circuitBreaker.recordSuccess();
-            return response;
-        }).exceptionallyCompose(throwable -> {
-            if (attempt < config.get().getMaxRetries()) {
-                long backoff = retryStrategy.getNextDelay(attempt + 1);
-                logger.warn("Async retry attempt {}/{} after {}ms", attempt + 1, config.get().getMaxRetries(), backoff);
-                return CompletableFuture.runAsync(() -> {
-                        }, CompletableFuture.delayedExecutor(backoff, TimeUnit.MILLISECONDS, virtualThreadExecutor))
-                        .thenCompose(v -> executeWithAsyncRetry(request, attempt + 1));
+        }
+    }
+
+    /**
+     * Performs a single HTTP exchange, honouring the rate limit.
+     *
+     * @return the response body of a successful (HTTP 200) exchange
+     * @throws DeepLApiException if the API answers with a non-200 status
+     * @throws DeepLException    if the exchange fails with an I/O error or is interrupted
+     */
+    private String send(String requestBody, DeepLConfig current) throws DeepLException {
+        HttpRequest httpRequest = HttpRequest.newBuilder()
+                .uri(URI.create(current.getApiUrl()))
+                .header("Authorization", AUTH_SCHEME + current.getAuthKey())
+                .header("Content-Type", JSON_CONTENT_TYPE)
+                .timeout(Duration.ofMillis(current.getSocketTimeout()))
+                .POST(HttpRequest.BodyPublishers.ofString(requestBody, StandardCharsets.UTF_8))
+                .build();
+        try {
+            rateLimiter.acquire();
+            HttpResponse<String> response = httpClient.send(httpRequest, HttpResponse.BodyHandlers.ofString());
+            if (response.statusCode() != HTTP_OK) {
+                incrementErrorCount(HTTP_ERROR_PREFIX + response.statusCode());
+                throw new DeepLApiException("DeepL API request failed with status: " + response.statusCode(), response.statusCode());
             }
-            circuitBreaker.recordFailure();
-            failureCount.incrementAndGet();
-            incrementErrorCount(throwable.getCause().getClass().getSimpleName());
-            logger.error(ASYNC_TRANSLATION_FAILED, throwable);
-            return CompletableFuture.failedFuture(new DeepLException(ASYNC_TRANSLATION_FAILED, throwable.getCause()));
-        });
+            return response.body();
+        } catch (IOException e) {
+            throw failure(new DeepLException("Failed to send translation request", e));
+        } catch (InterruptedException e) {
+            throw interrupted(e);
+        }
+    }
+
+    private static boolean isRetryable(DeepLException e) {
+        if (e instanceof DeepLApiException apiException) {
+            return RETRYABLE_STATUS_CODES.contains(apiException.getStatusCode());
+        }
+        return e.getCause() instanceof IOException;
+    }
+
+    private void pause(long millis) throws DeepLException {
+        try {
+            Thread.sleep(millis);
+        } catch (InterruptedException e) {
+            throw interrupted(e);
+        }
+    }
+
+    private DeepLException interrupted(InterruptedException e) {
+        Thread.currentThread().interrupt();
+        return failure(new DeepLException("Translation interrupted", e));
+    }
+
+    /**
+     * Records the error type of a failure caused by an underlying exception and returns it for throwing.
+     */
+    private DeepLException failure(DeepLException e) {
+        incrementErrorCount(e.getCause().getClass().getSimpleName());
+        return e;
     }
 
     /**
@@ -407,76 +365,94 @@ public class DeepLClientImpl implements DeepLClient, Closeable {
      * @return the {@link TranslationCache}, or null if caching is disabled
      */
     public TranslationCache getCache() {
-        return cache;
+        return cache.get();
     }
 
     /**
      * Retrieves monitoring statistics for the client.
+     * <p>
+     * Requests answered from the cache or rejected by the circuit breaker never reach the API and
+     * are not counted as successes or failures. The average latency covers each counted request
+     * end to end, including rate limiting, retries and backoff.
+     * </p>
      *
      * @return a {@link MonitoringStats} object with cache, rate limiter, and request statistics
      */
     public MonitoringStats getMonitoringStats() {
-
-        CacheMonitoringStats cacheStats = cache != null ? new CacheMonitoringStats(
-                cache.getCacheHits(),
-                cache.getCacheMisses(),
-                cache.getCacheSize(),
-                cache.getCacheHitRatio(),
-                cache.getAllCache()
+        TranslationCache activeCache = cache.get();
+        CacheMonitoringStats cacheStats = activeCache != null ? new CacheMonitoringStats(
+                activeCache.getCacheHits(),
+                activeCache.getCacheMisses(),
+                activeCache.getCacheSize(),
+                activeCache.getCacheHitRatio(),
+                activeCache.getAllCache()
         ) : null;
 
-        long totalRequests = successCount.get() + failureCount.get();
-        double avgLatencyMillis = totalRequests == 0 ? 0 : totalLatencyNanos.get() / (totalRequests * 1_000_000.0);
+        long successes = successCount.get();
+        long failures = failureCount.get();
+        long totalRequests = successes + failures;
+        double avgLatencyMillis = totalRequests == 0 ? 0 : totalLatencyNanos.get() / (totalRequests * NANOS_PER_MILLI);
 
-        Map<String, Long> errorCountsSnapshot = new ConcurrentHashMap<>();
-
+        Map<String, Long> errorCountsSnapshot = new HashMap<>();
         errorTypeCounts.forEach((key, value) -> errorCountsSnapshot.put(key, value.get()));
 
         return new MonitoringStats(
                 cacheStats,
                 rateLimiter.getStats(),
-                successCount.get(),
-                failureCount.get(),
+                successes,
+                failures,
                 avgLatencyMillis,
-                errorCountsSnapshot
+                Map.copyOf(errorCountsSnapshot)
         );
     }
 
+    /**
+     * Releases all resources held by the client. Equivalent to {@link #shutdown()}.
+     */
     @Override
-    public void close() throws IOException {
+    public void close() {
         shutdown();
-        INSTANCES.remove(this);
     }
 
     /**
-     * Shuts down the virtual thread executor gracefully.
+     * Shuts down the client: waits up to 60 seconds for pending asynchronous translations, then
+     * stops the cache cleanup thread and the HTTP client created by this instance.
      * <p>
-     * Attempts to terminate within 60 seconds, otherwise forces shutdown.
+     * Calling this method more than once has no effect.
      * </p>
      */
     public void shutdown() {
+        if (!closed.compareAndSet(false, true)) {
+            return;
+        }
+        INSTANCES.remove(this);
         virtualThreadExecutor.shutdown();
         try {
-            if (!virtualThreadExecutor.awaitTermination(60, TimeUnit.SECONDS)) {
+            if (!virtualThreadExecutor.awaitTermination(EXECUTOR_SHUTDOWN_TIMEOUT_SECONDS, TimeUnit.SECONDS)) {
                 virtualThreadExecutor.shutdownNow();
                 logger.warn("Executor did not terminate gracefully");
             }
         } catch (InterruptedException e) {
-            logger.error("Shutdown interrupted", e);
             virtualThreadExecutor.shutdownNow();
             Thread.currentThread().interrupt();
+        }
+        TranslationCache activeCache = cache.get();
+        if (activeCache != null) {
+            activeCache.close();
+        }
+        if (ownsHttpClient) {
+            httpClient.shutdownNow();
         }
     }
 
     /**
      * Registers a JVM shutdown hook for automatic cleanup.
      */
-    private void registerShutdownHook() {
+    private static void registerShutdownHook() {
         if (SHUTDOWN_HOOK_REGISTERED.compareAndSet(false, true)) {
-            Runtime.getRuntime().addShutdownHook(new Thread(() -> {
-                INSTANCES.forEach(DeepLClientImpl::shutdown);
-                INSTANCES.clear();
-            }, "DeepLClientImpl-Shutdown-Hook"));
+            Runtime.getRuntime().addShutdownHook(new Thread(
+                    () -> List.copyOf(INSTANCES).forEach(DeepLClientImpl::shutdown),
+                    "DeepLClientImpl-Shutdown-Hook"));
         }
     }
 
@@ -490,24 +466,14 @@ public class DeepLClientImpl implements DeepLClient, Closeable {
     }
 
     /**
-     * Functional interface for suppliers that may throw exceptions.
-     *
-     * @param <T> the return type
-     */
-    @FunctionalInterface
-    private interface SupplierWithException<T> {
-        T get() throws Exception;
-    }
-
-    /**
      * Record for client monitoring statistics.
      *
      * @param cacheStats           cache performance metrics, or null if caching is disabled
      * @param rateLimiterStats     rate limiter statistics
-     * @param successCount         number of successful translations
-     * @param failureCount         number of failed translations
-     * @param averageLatencyMillis average request latency in milliseconds
-     * @param errorTypeCounts      map of error types to their counts
+     * @param successCount         number of translations successfully fetched from the API
+     * @param failureCount         number of translations that failed
+     * @param averageLatencyMillis average latency of the counted translations in milliseconds
+     * @param errorTypeCounts      unmodifiable map of error types (HTTP status or exception name) to their counts
      */
     public record MonitoringStats(
             CacheMonitoringStats cacheStats,

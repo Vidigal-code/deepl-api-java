@@ -1,7 +1,9 @@
 package com.java.vidigal.code.language;
 
 import java.util.Arrays;
+import java.util.Locale;
 import java.util.Map;
+import java.util.Optional;
 import java.util.function.Function;
 import java.util.stream.Collectors;
 
@@ -44,7 +46,7 @@ public enum Language {
 
     private static final Map<String, Language> CODE_TO_LANGUAGE_MAP =
             Arrays.stream(values())
-                    .collect(Collectors.toMap(lang -> lang.getCode().toLowerCase(), Function.identity()));
+                    .collect(Collectors.toMap(lang -> lang.getCode().toLowerCase(Locale.ROOT), Function.identity()));
     private final String code;
 
     Language(String code) {
@@ -57,11 +59,11 @@ public enum Language {
      * @param code The language code (e.g., "EN", "fr").
      * @return An Optional containing the Language, or empty if not found.
      */
-    public static java.util.Optional<Language> fromCode(String code) {
+    public static Optional<Language> fromCode(String code) {
         if (code == null || code.isBlank()) {
-            return java.util.Optional.empty();
+            return Optional.empty();
         }
-        return java.util.Optional.ofNullable(CODE_TO_LANGUAGE_MAP.get(code.toLowerCase()));
+        return Optional.ofNullable(CODE_TO_LANGUAGE_MAP.get(code.toLowerCase(Locale.ROOT)));
     }
 
     /**

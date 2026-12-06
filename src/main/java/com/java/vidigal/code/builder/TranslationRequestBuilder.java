@@ -1,9 +1,6 @@
 package com.java.vidigal.code.builder;
 
 import com.java.vidigal.code.request.TranslationRequest;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
 import java.util.ArrayList;
 import java.util.List;
 
@@ -19,7 +16,6 @@ import java.util.List;
  */
 public class TranslationRequestBuilder {
 
-    private static final Logger logger = LoggerFactory.getLogger(TranslationRequestBuilder.class);
     private static final int MAX_TEXT_LENGTH = 50_000; // DeepL API text length limit
 
     private final List<String> text = new ArrayList<>();
@@ -39,11 +35,9 @@ public class TranslationRequestBuilder {
      */
     public TranslationRequestBuilder addText(String text) {
         if (text == null || text.isBlank()) {
-            logger.error("Text cannot be null or empty");
             throw new IllegalArgumentException("Text cannot be null or empty");
         }
         if (text.length() > MAX_TEXT_LENGTH) {
-            logger.error("Text length {} exceeds maximum allowed: {}", text.length(), MAX_TEXT_LENGTH);
             throw new IllegalArgumentException("Text length exceeds maximum of " + MAX_TEXT_LENGTH + " characters");
         }
         this.text.add(text);
@@ -83,11 +77,9 @@ public class TranslationRequestBuilder {
      */
     public TranslationRequest build() {
         if (text.isEmpty()) {
-            logger.error("No text provided for translation request");
             throw new IllegalStateException("Text cannot be empty");
         }
         if (targetLang == null || targetLang.isBlank()) {
-            logger.error("Target language is null or empty");
             throw new IllegalStateException("Target language cannot be null or empty");
         }
         return new TranslationRequest(text, targetLang, sourceLang);

@@ -2,7 +2,10 @@ package com.java.vidigal.code.test.config;
 
 import com.java.vidigal.code.utilities.config.DeepLConfig;
 import com.java.vidigal.code.utilities.config.DeepLConfigBuilder;
+import com.java.vidigal.code.utilities.config.RetryStrategy;
 import org.junit.jupiter.api.Test;
+import org.junit.jupiter.params.ParameterizedTest;
+import org.junit.jupiter.params.provider.ValueSource;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -188,5 +191,66 @@ class DeepLConfigBuilderTest {
                 "Expected IllegalArgumentException for null persistent cache path"
         );
         assertEquals("Persistent cache path cannot be null or empty", exception.getMessage(), "Exception message should indicate null or empty cache path");
+    }
+
+    /**
+     * Tests that an API URL that is not an absolute HTTP(S) URL is rejected.
+     */
+    @ParameterizedTest
+    @ValueSource(strings = {"api.deepl.com/v2/translate", "ftp://api.deepl.com/v2/translate", "https://", "not a url"})
+    void shouldThrowExceptionForMalformedApiUrl(String apiUrl) {
+        DeepLConfigBuilder builder = DeepLConfig.builder();
+
+        IllegalArgumentException exception = assertThrows(IllegalArgumentException.class, () -> builder.apiUrl(apiUrl));
+
+        assertEquals("API URL must be a valid http or https URL", exception.getMessage());
+    }
+
+    /**
+     * Tests that a configuration cannot be built without the required API URL and auth key.
+     */
+    @Test
+    void shouldRequireApiUrlAndAuthKey() {
+        DeepLConfigBuilder withoutAuthKey = DeepLConfig.builder().apiUrl("https://api.deepl.com/v2/translate");
+        DeepLConfigBuilder withoutApiUrl = DeepLConfig.builder().authKey("test-key");
+        DeepLConfigBuilder builder = DeepLConfig.builder();
+
+        assertThrows(IllegalArgumentException.class, withoutAuthKey::build);
+        assertThrows(IllegalArgumentException.class, withoutApiUrl::build);
+        assertThrows(IllegalArgumentException.class, () -> builder.authKey(" "));
+    }
+
+    /**
+     * Tests the remaining range checks of the builder.
+     */
+    @Test
+    void shouldThrowExceptionForOutOfRangeSettings() {
+        DeepLConfigBuilder builder = DeepLConfig.builder();
+
+        assertThrows(IllegalArgumentException.class, () -> builder.maxRetries(6));
+        assertThrows(IllegalArgumentException.class, () -> builder.maxRetries(-1));
+        assertThrows(IllegalArgumentException.class, () -> builder.rateLimitCooldown(-1));
+        assertThrows(IllegalArgumentException.class, () -> builder.rateLimitCooldown(60_001));
+        assertThrows(IllegalArgumentException.class, () -> builder.cacheTtlMillis(-1));
+        assertThrows(IllegalArgumentException.class, () -> builder.socketTimeout(60_001));
+        assertThrows(IllegalArgumentException.class, () -> builder.connectionTimeout(30_001));
+        assertThrows(IllegalArgumentException.class, () -> builder.maxRequestsPerSecond(101));
+        assertThrows(IllegalArgumentException.class, () -> builder.retryStrategy(null));
+    }
+
+    /**
+     * Tests that a custom retry strategy is carried into the configuration.
+     */
+    @Test
+    void shouldUseCustomRetryStrategy() {
+        RetryStrategy fixedDelay = attempt -> 25;
+
+        DeepLConfig config = DeepLConfig.builder()
+                .apiUrl("https://api.deepl.com/v2/translate")
+                .authKey("test-key")
+                .retryStrategy(fixedDelay)
+                .build();
+
+        assertSame(fixedDelay, config.getRetryStrategy());
     }
 }

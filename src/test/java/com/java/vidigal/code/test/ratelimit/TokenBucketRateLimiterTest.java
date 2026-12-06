@@ -53,21 +53,20 @@ class TokenBucketRateLimiterTest {
     }
 
     /**
-     * Tests that tokens are refilled over time according to the configured refill period. Verifies
-     * that after depleting tokens and waiting for the refill period, new tokens are available for
-     * acquisition, and the current token count is non-negative.
+     * Tests that an emptied bucket is refilled over time, so a further token can be acquired.
      *
-     * @throws InterruptedException if the thread is interrupted during token acquisition or sleep.
+     * @throws InterruptedException if the thread is interrupted while acquiring tokens.
      */
     @Test
     void shouldRefillTokensAfterTime() throws InterruptedException {
-        for (int i = 0; i < 5; i++) {
-            rateLimiter.acquire();
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(100, 0, false);
+        for (int i = 0; i < 100; i++) {
+            limiter.acquire();
         }
-        Thread.sleep(1100); // Wait for refill (1 token per 200ms, 5 tokens in ~1000ms)
-        rateLimiter.acquire();
-        TokenBucketRateLimiter.RateLimiterStats stats = rateLimiter.getStats();
-        assertTrue(stats.currentTokens() >= 0, "Current tokens should be non-negative after refill");
+
+        limiter.acquire(); // blocks until the bucket is refilled
+
+        assertTrue(limiter.getStats().refillCount() > 0, "A refill should have happened to grant the extra token");
     }
 
     /**
@@ -142,5 +141,57 @@ class TokenBucketRateLimiterTest {
         TokenBucketRateLimiter.RateLimiterStats stats = rateLimiter.getStats();
         assertTrue(stats.currentTokens() <= 5, "Current tokens should not exceed capacity");
         executor.shutdown();
+    }
+
+    /**
+     * Tests that a zero cooldown still waits for the next refill instead of spinning or failing.
+     *
+     * @throws InterruptedException if the thread is interrupted while acquiring tokens.
+     */
+    @Test
+    void shouldWaitForRefillWhenCooldownIsZero() throws InterruptedException {
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(20, 0, true);
+        long start = System.nanoTime();
+
+        for (int i = 0; i < 22; i++) {
+            limiter.acquire();
+        }
+
+        long elapsedMillis = TimeUnit.NANOSECONDS.toMillis(System.nanoTime() - start);
+        assertTrue(elapsedMillis >= 50, "Two tokens beyond the burst need two 50 ms refills, took " + elapsedMillis + " ms");
+        assertTrue(elapsedMillis < 2000, "Waiting should be bounded by the refill interval, took " + elapsedMillis + " ms");
+    }
+
+    /**
+     * Tests that {@link TokenBucketRateLimiter#tryAcquire()} never blocks and reports depletion.
+     */
+    @Test
+    void shouldTryAcquireWithoutBlocking() {
+        TokenBucketRateLimiter limiter = new TokenBucketRateLimiter(1, 1000, false);
+
+        assertTrue(limiter.tryAcquire(), "The first token should be available");
+        assertFalse(limiter.tryAcquire(), "The bucket should be empty right after");
+    }
+
+    /**
+     * Tests that updating the limiter changes its capacity and trims the available tokens.
+     */
+    @Test
+    void shouldApplyUpdatedLimits() {
+        rateLimiter.update(2, 0);
+
+        TokenBucketRateLimiter.RateLimiterStats stats = rateLimiter.getStats();
+        assertEquals(2, stats.capacity(), "Capacity should follow the update");
+        assertTrue(stats.currentTokens() <= 2, "Available tokens should not exceed the new capacity");
+    }
+
+    /**
+     * Tests that invalid limits are rejected on construction and on update.
+     */
+    @Test
+    void shouldRejectInvalidLimits() {
+        assertThrows(IllegalArgumentException.class, () -> new TokenBucketRateLimiter(5, -1, false));
+        assertThrows(IllegalArgumentException.class, () -> rateLimiter.update(0, 1000));
+        assertThrows(IllegalArgumentException.class, () -> rateLimiter.update(5, -1));
     }
 }

@@ -1,16 +1,19 @@
 package com.java.vidigal.code.language;
 
+import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
+import java.io.UncheckedIOException;
 import java.net.URI;
 import java.net.http.HttpClient;
 import java.net.http.HttpRequest;
 import java.net.http.HttpResponse;
 import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.CompletableFuture;
@@ -31,6 +34,13 @@ import java.util.stream.Stream;
 public class LanguageRegistry {
 
     private static final Logger logger = LoggerFactory.getLogger(LanguageRegistry.class);
+    private static final int HTTP_OK = 200;
+    private static final String LANGUAGES_RESOURCE = "languages";
+    private static final String TARGET_LANGUAGES_QUERY = "type=target";
+    private static final String AUTH_SCHEME = "DeepL-Auth-Key ";
+    private static final String LANGUAGE_CODE_FIELD = "language";
+    private static final TypeReference<List<Map<String, Object>>> LANGUAGES_TYPE = new TypeReference<>() {
+    };
 
     private final Set<String> supportedLanguages = ConcurrentHashMap.newKeySet();
     private final AtomicBoolean hasFetchedFromApi = new AtomicBoolean(false);
@@ -82,67 +92,80 @@ public class LanguageRegistry {
 
     /**
      * Asynchronously fetches supported languages from the DeepL API.
-     * Only fetches once unless reset.
+     * Only fetches once unless reset. A failed fetch completes with {@code false} and may be retried.
      *
      * @param apiUrl  the DeepL API base URL (e.g., "https://api.deepl.com/v2")
      * @param authKey the DeepL authentication key
      * @return a CompletableFuture indicating success (true) or failure (false)
-     * @throws IllegalArgumentException if {@code apiUrl} or {@code authKey} is null or blank
+     * @throws IllegalArgumentException if {@code apiUrl} or {@code authKey} is null or blank,
+     *                                  or {@code apiUrl} is not a valid HTTP(S) URL
      */
     public CompletableFuture<Boolean> fetchFromApi(String apiUrl, String authKey) {
         if (apiUrl == null || apiUrl.isBlank()) {
-            logger.error("API URL cannot be null or blank");
             throw new IllegalArgumentException("API URL cannot be null or blank");
         }
         if (authKey == null || authKey.isBlank()) {
-            logger.error("Authentication key cannot be null or blank");
             throw new IllegalArgumentException("Authentication key cannot be null or blank");
         }
+
+        HttpRequest request = HttpRequest.newBuilder()
+                .uri(languagesUri(apiUrl))
+                .header("Authorization", AUTH_SCHEME + authKey)
+                .GET()
+                .build();
 
         if (hasFetchedFromApi.getAndSet(true)) {
             logger.debug("Languages already fetched from API, skipping");
             return CompletableFuture.completedFuture(true);
         }
 
-        return CompletableFuture.supplyAsync(() -> {
-            try {
-                HttpRequest request = HttpRequest.newBuilder()
-                        .uri(URI.create(apiUrl + "/languages?type=target"))
-                        .header("Authorization", "DeepL-Auth-Key " + authKey)
-                        .GET()
-                        .build();
-                HttpResponse<String> response = httpClient.send(request, HttpResponse.BodyHandlers.ofString());
-                if (response.statusCode() == 200) {
-                    List<Map<String, String>> languages = objectMapper.readValue(
-                            response.body(),
-                            new TypeReference<List<Map<String, String>>>() {
-                            }
-                    );
-                    Set<String> apiLanguages = languages.stream()
-                            .map(lang -> lang.get("language"))
-                            .filter(code -> code != null && !code.isBlank())
-                            .map(String::toLowerCase)
-                            .collect(Collectors.toSet());
-                    supportedLanguages.addAll(apiLanguages);
-                    logger.info("Successfully fetched {} languages from API", apiLanguages.size());
-                    return true;
-                } else {
-                    logger.error("Failed to fetch languages, status: {}, body: {}",
-                            response.statusCode(), response.body());
-                    hasFetchedFromApi.set(false);
+        return httpClient.sendAsync(request, HttpResponse.BodyHandlers.ofString())
+                .thenApply(this::registerLanguages)
+                .exceptionally(throwable -> {
+                    logger.error("Failed to fetch languages from API", throwable);
                     return false;
-                }
-            } catch (InterruptedException e) {
-                logger.error("Interrupted while fetching languages from API", e);
-                Thread.currentThread().interrupt();
-                hasFetchedFromApi.set(false);
-                return false;
-            } catch (Exception e) {
-                logger.error("Exception while fetching languages from API", e);
-                hasFetchedFromApi.set(false);
-                return false;
-            }
-        });
+                })
+                .thenApply(fetched -> {
+                    if (Boolean.FALSE.equals(fetched)) {
+                        hasFetchedFromApi.set(false);
+                    }
+                    return fetched;
+                });
+    }
+
+    private static URI languagesUri(String apiUrl) {
+        String baseUrl = apiUrl.endsWith("/") ? apiUrl : apiUrl + '/';
+        return URI.create(baseUrl + LANGUAGES_RESOURCE + '?' + TARGET_LANGUAGES_QUERY);
+    }
+
+    /**
+     * Adds the languages contained in a successful API response to the supported set.
+     *
+     * @param response the HTTP response of the languages endpoint
+     * @return true if the response was successful and its languages were registered
+     * @throws UncheckedIOException if the response body is not the expected JSON
+     */
+    private boolean registerLanguages(HttpResponse<String> response) {
+        if (response.statusCode() != HTTP_OK) {
+            logger.error("Failed to fetch languages, status: {}", response.statusCode());
+            return false;
+        }
+        List<Map<String, Object>> languages;
+        try {
+            languages = objectMapper.readValue(response.body(), LANGUAGES_TYPE);
+        } catch (JsonProcessingException e) {
+            throw new UncheckedIOException(e);
+        }
+        Set<String> apiLanguages = languages.stream()
+                .map(language -> language.get(LANGUAGE_CODE_FIELD))
+                .filter(String.class::isInstance)
+                .map(String.class::cast)
+                .filter(code -> !code.isBlank())
+                .map(LanguageRegistry::normalize)
+                .collect(Collectors.toSet());
+        supportedLanguages.addAll(apiLanguages);
+        logger.info("Successfully fetched {} languages from API", apiLanguages.size());
+        return true;
     }
 
     /**
@@ -155,7 +178,7 @@ public class LanguageRegistry {
         if (code == null || code.isBlank()) {
             return false;
         }
-        return supportedLanguages.contains(code.toLowerCase());
+        return supportedLanguages.contains(normalize(code));
     }
 
     /**
@@ -165,7 +188,7 @@ public class LanguageRegistry {
      */
     public void addLanguage(String code) {
         if (code != null && !code.isBlank()) {
-            supportedLanguages.add(code.toLowerCase());
+            supportedLanguages.add(normalize(code));
             logger.debug("Added custom language: {}", code);
         }
     }
@@ -177,7 +200,7 @@ public class LanguageRegistry {
      */
     public void removeLanguage(String code) {
         if (code != null && !code.isBlank()) {
-            supportedLanguages.remove(code.toLowerCase());
+            supportedLanguages.remove(normalize(code));
             logger.debug("Removed language: {}", code);
         }
     }
@@ -188,11 +211,15 @@ public class LanguageRegistry {
     public void resetToDefaults() {
         supportedLanguages.clear();
         Set<String> defaultCodes = Stream.of(Language.values())
-                .map(lang -> lang.getCode().toLowerCase())
+                .map(lang -> normalize(lang.getCode()))
                 .collect(Collectors.toSet());
         supportedLanguages.addAll(defaultCodes);
         hasFetchedFromApi.set(false);
         logger.debug("Reset to default languages: {} languages loaded", defaultCodes.size());
+    }
+
+    private static String normalize(String code) {
+        return code.toLowerCase(Locale.ROOT);
     }
 
     /**

@@ -6,16 +6,14 @@ import com.java.vidigal.code.client.DeepLClientImpl;
 import com.java.vidigal.code.exception.DeepLException;
 import com.java.vidigal.code.language.LanguageRegistry;
 import com.java.vidigal.code.request.Translation;
+import com.java.vidigal.code.request.TranslationRequest;
 import com.java.vidigal.code.request.TranslationResponse;
 import com.java.vidigal.code.utilities.cache.TranslationCache;
 import com.java.vidigal.code.utilities.config.DeepLConfig;
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
-import java.io.IOException;
 import java.util.List;
 import java.util.concurrent.CompletableFuture;
-import java.util.function.UnaryOperator;
+import java.util.concurrent.CompletionException;
+import java.util.function.Function;
 
 /**
  * A facade for simplified interaction with the DeepL translation API.
@@ -23,28 +21,25 @@ import java.util.function.UnaryOperator;
  * Provides high-level methods for synchronous and asynchronous translations, supporting single and
  * batch text operations. Integrates with {@link DeepLClient} for API communication,
  * {@link LanguageRegistry} for language validation, and supports caching and monitoring.
- * Ensures proper resource management and validation, using SLF4J for logging.
+ * Ensures proper resource management and validation.
  * </p>
- * <h3>Example Usage:</h3>
+ * <p>Example usage:</p>
  * <pre>{@code
- * DeepLPlugin plugin = new DeepLPlugin("https://api.deepl.com/v2/translate", "your-auth-key");
- * String translated = plugin.translateText("Bonjour", "EN", "FR");
- * System.out.println(translated); // Outputs: "Hello"
- * plugin.shutdown();
+ * try (DeepLPlugin plugin = new DeepLPlugin("https://api.deepl.com/v2/translate", authKey)) {
+ *     String translated = plugin.translateText("Bonjour", "EN", "FR"); // "Hello"
+ * }
  * }</pre>
  *
  * @author Vidigal
  * @version 1.0
  * @since 1.0
  */
-public class DeepLPlugin {
+public class DeepLPlugin implements AutoCloseable {
 
-    private static final Logger logger = LoggerFactory.getLogger(DeepLPlugin.class);
     private static final int MAX_BATCH_SIZE = 50;
     private static final String TEXT_NOT_NULL_OR_EMPTY = "Text to translate must not be null or empty";
     private static final String TARGET_LANG_NOT_NULL_OR_EMPTY = "Target language must not be null or empty";
     private static final String TEXT_BATCH_NOT_NULL_OR_EMPTY = "Text batch to translate must not be null or empty";
-    private static final UnaryOperator<String> TO_LOWER_CASE = String::toLowerCase;
     private final DeepLClient client;
     private final LanguageRegistry languageRegistry;
 
@@ -56,7 +51,17 @@ public class DeepLPlugin {
      * @throws IllegalArgumentException if {@code apiUrl} or {@code authKey} is null or empty
      */
     public DeepLPlugin(String apiUrl, String authKey) {
-        this(DeepLConfig.builder().apiUrl(apiUrl).authKey(authKey).build(), new LanguageRegistry());
+        this(DeepLConfig.builder().apiUrl(apiUrl).authKey(authKey).build());
+    }
+
+    /**
+     * Constructs a {@code DeepLPlugin} with a custom configuration.
+     *
+     * @param config the configuration for the DeepL client
+     * @throws IllegalArgumentException if {@code config} is null
+     */
+    public DeepLPlugin(DeepLConfig config) {
+        this(config, null);
     }
 
     /**
@@ -67,22 +72,25 @@ public class DeepLPlugin {
      * @throws IllegalArgumentException if {@code config} is null
      */
     public DeepLPlugin(DeepLConfig config, LanguageRegistry languageRegistry) {
-        if (config == null) {
-            logger.error("Configuration cannot be null");
-            throw new IllegalArgumentException("Configuration cannot be null");
-        }
-        this.client = new DeepLClientImpl(config);
-        this.languageRegistry = languageRegistry != null ? languageRegistry : new LanguageRegistry();
+        this(new DeepLClientImpl(config), languageRegistry);
     }
 
     /**
-     * Constructs a {@code DeepLPlugin} with a custom configuration.
+     * Constructs a {@code DeepLPlugin} on top of an existing client.
+     * <p>
+     * Useful to plug in a custom {@link DeepLClient} implementation or supply a test double. The plugin takes ownership of the client: {@link #shutdown()} closes it.
+     * </p>
      *
-     * @param config the configuration for the DeepL client
-     * @throws IllegalArgumentException if {@code config} is null
+     * @param client           the client used to reach the DeepL API
+     * @param languageRegistry the registry for validating supported languages, or null for default
+     * @throws IllegalArgumentException if {@code client} is null
      */
-    public DeepLPlugin(DeepLConfig config) {
-        this(config, new LanguageRegistry());
+    public DeepLPlugin(DeepLClient client, LanguageRegistry languageRegistry) {
+        if (client == null) {
+            throw new IllegalArgumentException("Client cannot be null");
+        }
+        this.client = client;
+        this.languageRegistry = languageRegistry != null ? languageRegistry : new LanguageRegistry();
     }
 
     /**
@@ -94,7 +102,7 @@ public class DeepLPlugin {
      * @throws DeepLException           if translation fails or target language is unsupported
      * @throws IllegalArgumentException if {@code text} or {@code targetLang} is invalid
      */
-    public String translate(String text, String targetLang) throws Exception {
+    public String translate(String text, String targetLang) throws DeepLException {
         return translateText(text, targetLang, null);
     }
 
@@ -107,7 +115,7 @@ public class DeepLPlugin {
      * @throws DeepLException           if translation fails or target language is unsupported
      * @throws IllegalArgumentException if {@code text} or {@code targetLang} is invalid
      */
-    public String translateText(String text, String targetLang) throws Exception {
+    public String translateText(String text, String targetLang) throws DeepLException {
         return translateText(text, targetLang, null);
     }
 
@@ -121,26 +129,9 @@ public class DeepLPlugin {
      * @throws DeepLException           if translation fails or languages are unsupported
      * @throws IllegalArgumentException if {@code text} or {@code targetLang} is invalid
      */
-    public String translateText(String text, String targetLang, String sourceLang) throws Exception {
-        validateInputs(text, targetLang);
-        validateLanguage(targetLang, sourceLang);
-
-        TranslationRequestBuilder builder = new TranslationRequestBuilder()
-                .addText(text)
-                .setTargetLang(targetLang)
-                .setSourceLang(sourceLang != null && !sourceLang.isBlank() ? sourceLang : null);
-
-        TranslationResponse response = client.translate(builder.build());
-        List<Translation> translations = response.getTranslations();
-
-        if (translations == null || translations.isEmpty()) {
-            logger.error("No translations returned for text: {}", text);
-            throw new DeepLException("No translations returned");
-        }
-
-        String translatedText = translations.getFirst().getText();
-        logger.debug("Translated text to {}: {}", targetLang, translatedText);
-        return translatedText;
+    public String translateText(String text, String targetLang, String sourceLang) throws DeepLException {
+        TranslationRequest request = singleTextRequest(text, targetLang, sourceLang);
+        return firstTranslation(client.translate(request));
     }
 
     /**
@@ -153,30 +144,9 @@ public class DeepLPlugin {
      * @throws DeepLException           if translation fails or languages are invalid
      * @throws IllegalArgumentException if {@code texts} or {@code targetLang} is invalid
      */
-    public List<String> translateBatch(List<String> texts, String targetLang, String sourceLang) throws Exception {
-        validateBatchInputs(texts, targetLang);
-        validateLanguage(targetLang, sourceLang);
-
-        TranslationRequestBuilder builder = new TranslationRequestBuilder()
-                .setTargetLang(targetLang)
-                .setSourceLang(sourceLang != null && !sourceLang.isBlank() ? sourceLang : null);
-
-        for (String text : texts) {
-            builder.addText(text);
-        }
-
-        TranslationResponse response = client.translate(builder.build());
-
-        List<Translation> translations = response.getTranslations();
-        if (translations == null || translations.size() != texts.size()) {
-            logger.error("Invalid translation count: expected {}, got {}", texts.size(), translations == null ? 0 : translations.size());
-            throw new DeepLException("Invalid translation count");
-        }
-
-
-        List<String> translatedTexts = translations.stream().map(Translation::getText).toList();
-        logger.debug("Translated batch of {} texts to {}", texts.size(), targetLang);
-        return translatedTexts;
+    public List<String> translateBatch(List<String> texts, String targetLang, String sourceLang) throws DeepLException {
+        TranslationRequest request = batchRequest(texts, targetLang, sourceLang);
+        return allTranslations(client.translate(request), texts.size());
     }
 
     /**
@@ -188,12 +158,16 @@ public class DeepLPlugin {
      * @throws DeepLException           if the target language is invalid
      * @throws IllegalArgumentException if {@code text} or {@code targetLang} is invalid
      */
-    public CompletableFuture<String> translateTextAsync(String text, String targetLang) throws Exception {
+    public CompletableFuture<String> translateTextAsync(String text, String targetLang) throws DeepLException {
         return translateTextAsync(text, targetLang, null);
     }
 
     /**
      * Asynchronously translates a single text to the target language, optionally specifying the source language.
+     * <p>
+     * Invalid arguments are reported immediately. A failed translation completes the future
+     * exceptionally with a {@link DeepLException} as its cause.
+     * </p>
      *
      * @param text       the text to translate
      * @param targetLang the target language code (e.g., "EN", "FR")
@@ -202,37 +176,17 @@ public class DeepLPlugin {
      * @throws DeepLException           if languages are invalid
      * @throws IllegalArgumentException if {@code text} or {@code targetLang} is invalid
      */
-    public CompletableFuture<String> translateTextAsync(String text, String targetLang, String sourceLang) throws Exception {
-        validateInputs(text, targetLang);
-        validateLanguage(targetLang, sourceLang);
-
-        TranslationRequestBuilder builder = new TranslationRequestBuilder()
-                .addText(text)
-                .setTargetLang(targetLang)
-                .setSourceLang(sourceLang != null && !sourceLang.isBlank() ? sourceLang : null);
-
-        return client.translateAsync(builder.build())
-                .thenApply(response -> {
-                    List<Translation> translations = response.getTranslations();
-                    if (translations == null || translations.isEmpty()) {
-                        logger.error("No translations returned for text: {}", text);
-                        try {
-                            logger.error("Translated text to {}: {}", targetLang, text);
-                            throw new DeepLException("No translations returned");
-                        } catch (DeepLException e) {
-                            logger.error(e.getMessage());
-                            throw new RuntimeException(e);
-                        }
-                    }
-                    String translatedText = translations.getFirst().getText();
-                    logger.debug("Translated text to {}: {}", targetLang, translatedText);
-                    return translatedText;
-                });
-
+    public CompletableFuture<String> translateTextAsync(String text, String targetLang, String sourceLang) throws DeepLException {
+        TranslationRequest request = singleTextRequest(text, targetLang, sourceLang);
+        return client.translateAsync(request).thenApply(completing(DeepLPlugin::firstTranslation));
     }
 
     /**
      * Asynchronously translates a batch of texts to the target language, optionally specifying the source language.
+     * <p>
+     * Invalid arguments are reported immediately. A failed translation completes the future
+     * exceptionally with a {@link DeepLException} as its cause.
+     * </p>
      *
      * @param texts      the list of texts to translate
      * @param targetLang the target language code (e.g., "EN", "DE")
@@ -241,84 +195,44 @@ public class DeepLPlugin {
      * @throws DeepLException           if languages are invalid
      * @throws IllegalArgumentException if {@code texts} or {@code targetLang} is invalid
      */
-    public CompletableFuture<List<String>> translateBatchAsync(List<String> texts, String targetLang, String sourceLang) throws Exception {
-        validateBatchInputs(texts, targetLang);
-        validateLanguage(targetLang, sourceLang);
+    public CompletableFuture<List<String>> translateBatchAsync(List<String> texts, String targetLang, String sourceLang) throws DeepLException {
+        TranslationRequest request = batchRequest(texts, targetLang, sourceLang);
+        int expectedCount = texts.size();
+        return client.translateAsync(request).thenApply(completing(response -> allTranslations(response, expectedCount)));
+    }
+
+    private TranslationRequest singleTextRequest(String text, String targetLang, String sourceLang) throws DeepLException {
+        if (text == null || text.isBlank()) {
+            throw new IllegalArgumentException(TEXT_NOT_NULL_OR_EMPTY);
+        }
+        return buildRequest(List.of(text), targetLang, sourceLang);
+    }
+
+    private TranslationRequest batchRequest(List<String> texts, String targetLang, String sourceLang) throws DeepLException {
+        if (texts == null || texts.isEmpty()) {
+            throw new IllegalArgumentException(TEXT_BATCH_NOT_NULL_OR_EMPTY);
+        }
+        if (texts.size() > MAX_BATCH_SIZE) {
+            throw new IllegalArgumentException("Batch size exceeds maximum of " + MAX_BATCH_SIZE);
+        }
+        return buildRequest(texts, targetLang, sourceLang);
+    }
+
+    /**
+     * Validates the languages and builds the request. A blank source language means auto-detection.
+     */
+    private TranslationRequest buildRequest(List<String> texts, String targetLang, String sourceLang) throws DeepLException {
+        if (targetLang == null || targetLang.isBlank()) {
+            throw new IllegalArgumentException(TARGET_LANG_NOT_NULL_OR_EMPTY);
+        }
+        String effectiveSourceLang = sourceLang == null || sourceLang.isBlank() ? null : sourceLang;
+        validateLanguages(targetLang, effectiveSourceLang);
 
         TranslationRequestBuilder builder = new TranslationRequestBuilder()
                 .setTargetLang(targetLang)
-                .setSourceLang(sourceLang != null && !sourceLang.isBlank() ? sourceLang : null);
-
-        for (String text : texts) {
-            builder.addText(text);
-        }
-
-        return client.translateAsync(builder.build())
-                .thenApply(response -> {
-                    List<Translation> translations = response.getTranslations();
-                    if (translations == null || translations.size() != texts.size()) {
-                        logger.error("Invalid translation count: expected {}, got {}", texts.size(), translations == null ? 0 : translations.size());
-                        try {
-                            logger.error("Translated batch of {} texts to {}", texts.size(), targetLang);
-                            throw new DeepLException("Invalid translation count");
-                        } catch (DeepLException e) {
-                            try {
-                                logger.error(e.getMessage());
-                                throw new RuntimeException(e);
-                            } catch (RuntimeException ex) {
-                                logger.error(ex.getMessage());
-                                throw new RuntimeException(ex);
-                            }
-                        }
-                    }
-                    List<String> translatedTexts = translations.stream().map(Translation::getText).toList();
-                    logger.debug("Translated batch of {} texts to {}", texts.size(), targetLang);
-                    return translatedTexts;
-                })
-                .exceptionallyCompose(throwable -> {
-                    logger.error("Async batch translation failed", throwable);
-                    return CompletableFuture.failedFuture(new DeepLException("Async batch translation failed", throwable.getCause()));
-                });
-    }
-
-    /**
-     * Validates input text and target language.
-     *
-     * @param text       the text to validate
-     * @param targetLang the target language code to validate
-     * @throws IllegalArgumentException if inputs are invalid
-     */
-    private void validateInputs(String text, String targetLang) {
-        if (text == null || text.isBlank()) {
-            logger.error(TEXT_NOT_NULL_OR_EMPTY);
-            throw new IllegalArgumentException(TEXT_NOT_NULL_OR_EMPTY);
-        }
-        if (targetLang == null || targetLang.isBlank()) {
-            logger.error(TARGET_LANG_NOT_NULL_OR_EMPTY);
-            throw new IllegalArgumentException(TARGET_LANG_NOT_NULL_OR_EMPTY);
-        }
-    }
-
-    /**
-     * Validates batch input texts and target language.
-     *
-     * @param texts      the list of texts to validate
-     * @param targetLang the target language code to validate
-     * @throws IllegalArgumentException if inputs are invalid
-     */
-    private void validateBatchInputs(List<String> texts, String targetLang) {
-        if (texts == null || texts.isEmpty()) {
-            logger.error(TEXT_BATCH_NOT_NULL_OR_EMPTY);
-            throw new IllegalArgumentException(TEXT_BATCH_NOT_NULL_OR_EMPTY);
-        }
-        if (targetLang == null || targetLang.isBlank()) {
-            logger.error(TARGET_LANG_NOT_NULL_OR_EMPTY);
-            throw new IllegalArgumentException(TARGET_LANG_NOT_NULL_OR_EMPTY);
-        }
-        if (texts.size() > MAX_BATCH_SIZE) {
-            logger.error("Batch size {} exceeds maximum: {}", texts.size(), MAX_BATCH_SIZE);
-            throw new IllegalArgumentException("Batch size exceeds maximum of " + MAX_BATCH_SIZE);
-        }
+                .setSourceLang(effectiveSourceLang);
+        texts.forEach(builder::addText);
+        return builder.build();
     }
 
     /**
@@ -328,15 +242,43 @@ public class DeepLPlugin {
      * @param sourceLang the source language code (e.g., "FR"), or null for auto-detection
      * @throws DeepLException if languages are unsupported
      */
-    private void validateLanguage(String targetLang, String sourceLang) throws DeepLException {
-        if (!languageRegistry.isSupported(TO_LOWER_CASE.apply(targetLang))) {
-            logger.error("Unsupported target language: {}", targetLang);
+    private void validateLanguages(String targetLang, String sourceLang) throws DeepLException {
+        if (!languageRegistry.isSupported(targetLang)) {
             throw new DeepLException("Unsupported target language: " + targetLang);
         }
-        if (sourceLang != null && !sourceLang.isBlank() && !languageRegistry.isSupported(TO_LOWER_CASE.apply(sourceLang))) {
-            logger.error("Unsupported source language: {}", sourceLang);
+        if (sourceLang != null && !languageRegistry.isSupported(sourceLang)) {
             throw new DeepLException("Unsupported source language: " + sourceLang);
         }
+    }
+
+    private static String firstTranslation(TranslationResponse response) throws DeepLException {
+        List<Translation> translations = response.getTranslations();
+        if (translations == null || translations.isEmpty()) {
+            throw new DeepLException("No translations returned");
+        }
+        return translations.getFirst().getText();
+    }
+
+    private static List<String> allTranslations(TranslationResponse response, int expectedCount) throws DeepLException {
+        List<Translation> translations = response.getTranslations() == null ? List.of() : response.getTranslations();
+        if (translations.size() != expectedCount) {
+            throw new DeepLException("Invalid translation count: expected " + expectedCount + ", got " + translations.size());
+        }
+        return translations.stream().map(Translation::getText).toList();
+    }
+
+    /**
+     * Adapts a response mapper for use in a {@link CompletableFuture} stage, so that a
+     * {@link DeepLException} completes the stage exceptionally.
+     */
+    private static <T> Function<TranslationResponse, T> completing(ResponseMapper<T> mapper) {
+        return response -> {
+            try {
+                return mapper.map(response);
+            } catch (DeepLException e) {
+                throw new CompletionException(e);
+            }
+        };
     }
 
     /**
@@ -354,47 +296,55 @@ public class DeepLPlugin {
      * @return a list of cache entries, or an empty list if no cache is available
      */
     public List<TranslationCache.CacheEntry> getAllCache() {
-        if (client instanceof DeepLClientImpl impl && impl.getCache() != null) {
-            return impl.getCache().getAllCache();
-        }
-        logger.debug("No cache available, returning empty list");
-        return List.of();
+        TranslationCache cache = cache();
+        return cache != null ? cache.getAllCache() : List.of();
     }
 
     /**
      * Retrieves monitoring statistics for the DeepL client, if available.
      *
-     * @return monitoring statistics, or null if unavailable
+     * @return monitoring statistics, or null if the client does not provide them
      */
     public DeepLClientImpl.MonitoringStats getMonitoringStats() {
-        if (client instanceof DeepLClientImpl impl) {
-            return impl.getMonitoringStats();
-        }
-        logger.debug("Client is not DeepLClientImpl, returning null stats");
-        return null;
+        return client instanceof DeepLClientImpl impl ? impl.getMonitoringStats() : null;
     }
 
     /**
      * Shuts down all resources associated with the DeepL client.
      */
     public void shutdown() {
-        if (client instanceof DeepLClientImpl impl) {
-            try {
-                impl.close();
-            } catch (IOException e) {
-                logger.error("Failed to close DeepLClientImpl", e);
-            }
-        }
+        client.close();
+    }
+
+    /**
+     * Shuts down all resources associated with the DeepL client. Equivalent to {@link #shutdown()}.
+     */
+    @Override
+    public void close() {
+        shutdown();
     }
 
     /**
      * Clears the translation cache, if available.
      */
     public void clearCache() {
-        if (client instanceof DeepLClientImpl impl && impl.getCache() != null) {
-            impl.getCache().clear();
-        } else {
-            logger.debug("No cache available to clear");
+        TranslationCache cache = cache();
+        if (cache != null) {
+            cache.clear();
         }
+    }
+
+    private TranslationCache cache() {
+        return client instanceof DeepLClientImpl impl ? impl.getCache() : null;
+    }
+
+    /**
+     * Maps a translation response to a result, failing with {@link DeepLException} when it is unusable.
+     *
+     * @param <T> the result type
+     */
+    @FunctionalInterface
+    private interface ResponseMapper<T> {
+        T map(TranslationResponse response) throws DeepLException;
     }
 }

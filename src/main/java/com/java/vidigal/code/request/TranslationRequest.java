@@ -1,12 +1,21 @@
 package com.java.vidigal.code.request;
 
+import com.fasterxml.jackson.annotation.JsonAutoDetect;
+import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonProperty;
 
 import java.util.List;
 
 /**
  * Represents a translation request to the DeepL API.
+ * <p>
+ * Instances are immutable. Only the annotated fields are serialized, and an unspecified source
+ * language is omitted from the JSON body so the API auto-detects it.
+ * </p>
  */
+@JsonAutoDetect(fieldVisibility = JsonAutoDetect.Visibility.ANY,
+        getterVisibility = JsonAutoDetect.Visibility.NONE)
+@JsonInclude(JsonInclude.Include.NON_NULL)
 public class TranslationRequest {
 
     @JsonProperty("text")
@@ -18,8 +27,15 @@ public class TranslationRequest {
     @JsonProperty("source_lang")
     private final String sourceLang;
 
+    /**
+     * Creates a translation request.
+     *
+     * @param text       the text segments to translate; copied defensively, must not be null or contain nulls
+     * @param targetLang the target language code
+     * @param sourceLang the source language code, or null for auto-detection
+     */
     public TranslationRequest(List<String> text, String targetLang, String sourceLang) {
-        this.text = text;
+        this.text = List.copyOf(text);
         this.targetLang = targetLang;
         this.sourceLang = sourceLang;
     }
@@ -27,7 +43,7 @@ public class TranslationRequest {
     /**
      * Gets the text segments to translate.
      *
-     * @return The text segments.
+     * @return An unmodifiable list of the text segments.
      */
     public List<String> getTextSegments() {
         return text;

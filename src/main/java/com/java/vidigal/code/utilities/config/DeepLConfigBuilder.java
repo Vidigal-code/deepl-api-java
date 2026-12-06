@@ -1,18 +1,21 @@
 package com.java.vidigal.code.utilities.config;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
+import java.net.URI;
+import java.net.URISyntaxException;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * A builder class for creating {@link DeepLConfig} instances with validated configuration settings.
  * <p>
  * This class provides a fluent API to configure the DeepL API client, including API access, timeouts,
  * rate limiting, retries, caching, and thread management. It enforces validation constraints (e.g.,
- * minimum/maximum timeouts, non-empty API URL) and logs errors using SLF4J. The builder pattern
+ * minimum/maximum timeouts, well-formed API URL) and reports violations with
+ * {@link IllegalArgumentException}. The builder pattern
  * ensures that {@link DeepLConfig} instances are immutable and properly initialized.
  * </p>
  *
- * <h3>Usage Example:</h3>
+ * <p>Usage example:</p>
  * <pre>{@code
  * DeepLConfig config = DeepLConfig.builder()
  *     .apiUrl("https://api.deepl.com/v2/translate")
@@ -32,9 +35,9 @@ import org.slf4j.LoggerFactory;
 public class DeepLConfigBuilder {
 
     /**
-     * Logger for recording validation errors during configuration building.
+     * URL schemes accepted for the API endpoint.
      */
-    private static final Logger logger = LoggerFactory.getLogger(DeepLConfigBuilder.class);
+    private static final Set<String> SUPPORTED_URL_SCHEMES = Set.of("http", "https");
     /**
      * Minimum allowed connection timeout in milliseconds (100ms).
      */
@@ -87,7 +90,7 @@ public class DeepLConfigBuilder {
      * The retry strategy used for handling failed requests with exponential backoff.
      * Initialized with default values: initial delay of 1000ms, multiplier of 2.0, and max delay of 30,000ms.
      */
-    private ExponentialBackoffStrategy retryStrategy = new ExponentialBackoffStrategy(1000, 2.0, 30_000);
+    private RetryStrategy retryStrategy = new ExponentialBackoffStrategy(1000, 2.0, 30_000);
     /**
      * The DeepL API endpoint URL (e.g., "https://api.deepl.com/v2/translate").
      */
@@ -207,7 +210,7 @@ public class DeepLConfigBuilder {
     }
 
     /**
-     * Sets the retry strategy for handling failed requests with exponential backoff.
+     * Sets the retry strategy that defines the delay between retry attempts.
      * <p>
      * The retry strategy defines the delay between retry attempts, including the initial delay,
      * multiplier for subsequent retries, and maximum delay to prevent excessive waiting.
@@ -221,15 +224,14 @@ public class DeepLConfigBuilder {
      * }</pre>
      * </p>
      *
-     * @param retryStrategy The exponential backoff strategy to use; must not be null.
+     * @param retryStrategy The retry strategy to use; must not be null.
      * @return This builder instance for method chaining.
      * @throws IllegalArgumentException if {@code retryStrategy} is null.
      * @see ExponentialBackoffStrategy
      * @since 1.0
      */
-    public DeepLConfigBuilder retryStrategy(ExponentialBackoffStrategy retryStrategy) {
+    public DeepLConfigBuilder retryStrategy(RetryStrategy retryStrategy) {
         if (retryStrategy == null) {
-            logger.error("Retry strategy cannot be null");
             throw new IllegalArgumentException("Retry strategy cannot be null");
         }
         this.retryStrategy = retryStrategy;
@@ -254,18 +256,30 @@ public class DeepLConfigBuilder {
      * }</pre>
      * </p>
      *
-     * @param apiUrl The API URL; must not be null or blank.
+     * @param apiUrl The API URL; must be an absolute {@code http} or {@code https} URL.
      * @return This builder instance for method chaining.
-     * @throws IllegalArgumentException if {@code apiUrl} is null or blank.
+     * @throws IllegalArgumentException if {@code apiUrl} is null, blank or not a valid HTTP(S) URL.
      * @since 1.0
      */
     public DeepLConfigBuilder apiUrl(String apiUrl) {
         if (apiUrl == null || apiUrl.isBlank()) {
-            logger.error("API URL is null or empty");
             throw new IllegalArgumentException("API URL cannot be null or blank");
+        }
+        if (!isHttpUrl(apiUrl)) {
+            throw new IllegalArgumentException("API URL must be a valid http or https URL");
         }
         this.apiUrl = apiUrl;
         return this;
+    }
+
+    private static boolean isHttpUrl(String url) {
+        try {
+            URI uri = new URI(url);
+            return uri.getScheme() != null && SUPPORTED_URL_SCHEMES.contains(uri.getScheme().toLowerCase(Locale.ROOT))
+                    && uri.getHost() != null;
+        } catch (URISyntaxException e) {
+            return false;
+        }
     }
 
     /**
@@ -290,7 +304,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder authKey(String authKey) {
         if (authKey == null || authKey.isBlank()) {
-            logger.error("Auth key is null or empty");
             throw new IllegalArgumentException("Auth key cannot be null or blank");
         }
         this.authKey = authKey;
@@ -312,7 +325,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder connectionTimeout(int connectionTimeout) {
         if (connectionTimeout < MIN_CONNECTION_TIMEOUT || connectionTimeout > MAX_CONNECTION_TIMEOUT) {
-            logger.error("Connection timeout out of range: {}", connectionTimeout);
             throw new IllegalArgumentException(
                     String.format("Connection timeout must be between %d and %d ms", MIN_CONNECTION_TIMEOUT, MAX_CONNECTION_TIMEOUT));
         }
@@ -334,7 +346,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder socketTimeout(int socketTimeout) {
         if (socketTimeout < MIN_SOCKET_TIMEOUT || socketTimeout > MAX_SOCKET_TIMEOUT) {
-            logger.error("Socket timeout out of range: {}", socketTimeout);
             throw new IllegalArgumentException(
                     String.format("Socket timeout must be between %d and %d ms", MIN_SOCKET_TIMEOUT, MAX_SOCKET_TIMEOUT));
         }
@@ -356,7 +367,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder maxRequestsPerSecond(int maxRequestsPerSecond) {
         if (maxRequestsPerSecond < MIN_REQUESTS_PER_SECOND || maxRequestsPerSecond > MAX_REQUESTS_PER_SECOND) {
-            logger.error("Max requests per second out of range: {}", maxRequestsPerSecond);
             throw new IllegalArgumentException(
                     String.format("Max requests per second must be between %d and %d", MIN_REQUESTS_PER_SECOND, MAX_REQUESTS_PER_SECOND));
         }
@@ -378,7 +388,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder maxRetries(int maxRetries) {
         if (maxRetries < MIN_RETRIES || maxRetries > MAX_RETRIES) {
-            logger.error("Max retries out of range: {}", maxRetries);
             throw new IllegalArgumentException(
                     String.format("Max retries must be between %d and %d", MIN_RETRIES, MAX_RETRIES));
         }
@@ -400,7 +409,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder rateLimitCooldown(long rateLimitCooldown) {
         if (rateLimitCooldown < MIN_COOLDOWN || rateLimitCooldown > MAX_COOLDOWN) {
-            logger.error("Rate limit cooldown out of range: {}", rateLimitCooldown);
             throw new IllegalArgumentException(
                     String.format("Rate limit cooldown must be between %d and %d ms", MIN_COOLDOWN, MAX_COOLDOWN));
         }
@@ -465,7 +473,6 @@ public class DeepLConfigBuilder {
     public DeepLConfigBuilder enablePersistentCache(boolean persistentCacheEnabled, String persistentCachePath) {
         this.persistentCacheEnabled = persistentCacheEnabled;
         if (persistentCacheEnabled && (persistentCachePath == null || persistentCachePath.isBlank())) {
-            logger.error("Persistent cache path is null or empty");
             throw new IllegalArgumentException("Persistent cache path cannot be null or empty");
         }
         this.persistentCachePath = persistentCachePath;
@@ -502,7 +509,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder cacheTtlMillis(long cacheTtlMillis) {
         if (cacheTtlMillis < MIN_CACHE_TTL) {
-            logger.error("Cache TTL is negative: {}", cacheTtlMillis);
             throw new IllegalArgumentException("Cache TTL must be non-negative");
         }
         this.cacheTtlMillis = cacheTtlMillis;
@@ -538,7 +544,6 @@ public class DeepLConfigBuilder {
      */
     public DeepLConfigBuilder cleanupIntervalMillis(long cleanupIntervalMillis) {
         if (cleanupIntervalMillis < MIN_CLEANUP_INTERVAL) {
-            logger.error("Cleanup interval too low: {}", cleanupIntervalMillis);
             throw new IllegalArgumentException("Cleanup interval must be at least " + MIN_CLEANUP_INTERVAL + " ms");
         }
         this.cleanupIntervalMillis = cleanupIntervalMillis;
@@ -552,10 +557,10 @@ public class DeepLConfigBuilder {
      * during construction.
      * </p>
      *
-     * @return The {@link ExponentialBackoffStrategy} for retry delays.
+     * @return The {@link RetryStrategy} for retry delays.
      * @since 1.0
      */
-    ExponentialBackoffStrategy getRetryStrategy() {
+    RetryStrategy getRetryStrategy() {
         return retryStrategy;
     }
 
@@ -577,7 +582,7 @@ public class DeepLConfigBuilder {
      * </p>
      *
      * @return A new {@link DeepLConfig} instance with the current configuration.
-     * @throws IllegalStateException if required configuration values (e.g., {@code apiUrl}, {@code authKey}) are not set.
+     * @throws IllegalArgumentException if required configuration values (e.g., {@code apiUrl}, {@code authKey}) are not set.
      * @see DeepLConfig
      * @since 1.0
      */

@@ -23,6 +23,7 @@ public class TokenBucketRateLimiter {
 
     private static final Logger logger = LoggerFactory.getLogger(TokenBucketRateLimiter.class);
     private static final long LOG_FREQUENCY = 100;
+    private static final long NANOS_PER_SECOND = TimeUnit.SECONDS.toNanos(1);
     private static final String MAX_REQUESTS_POSITIVE = "Max requests per second must be positive";
     private static final String COOLDOWN_NON_NEGATIVE = "Cooldown period must be non-negative";
     private final boolean cacheEnabled;
@@ -46,15 +47,13 @@ public class TokenBucketRateLimiter {
      */
     public TokenBucketRateLimiter(long maxRequestsPerSecond, long cooldownMillis, boolean cacheEnabled) {
         if (maxRequestsPerSecond <= 0) {
-            logger.error(MAX_REQUESTS_POSITIVE);
             throw new IllegalArgumentException(MAX_REQUESTS_POSITIVE);
         }
         if (cooldownMillis < 0) {
-            logger.error(COOLDOWN_NON_NEGATIVE);
             throw new IllegalArgumentException(COOLDOWN_NON_NEGATIVE);
         }
         this.capacity = maxRequestsPerSecond;
-        this.refillIntervalNanos = 1_000_000_000L / maxRequestsPerSecond;
+        this.refillIntervalNanos = NANOS_PER_SECOND / maxRequestsPerSecond;
         this.cooldownMillis = cooldownMillis;
         this.cacheEnabled = cacheEnabled;
         this.tokens = new AtomicLong(maxRequestsPerSecond);
@@ -70,17 +69,15 @@ public class TokenBucketRateLimiter {
      */
     public void update(long maxRequestsPerSecond, long cooldownMillis) {
         if (maxRequestsPerSecond <= 0) {
-            logger.error(MAX_REQUESTS_POSITIVE);
             throw new IllegalArgumentException(MAX_REQUESTS_POSITIVE);
         }
         if (cooldownMillis < 0) {
-            logger.error(COOLDOWN_NON_NEGATIVE);
             throw new IllegalArgumentException(COOLDOWN_NON_NEGATIVE);
         }
         lock.lock();
         try {
             this.capacity = maxRequestsPerSecond;
-            this.refillIntervalNanos = 1_000_000_000L / maxRequestsPerSecond;
+            this.refillIntervalNanos = NANOS_PER_SECOND / maxRequestsPerSecond;
             this.cooldownMillis = cooldownMillis;
             tokens.updateAndGet(current -> Math.min(current, maxRequestsPerSecond));
             tokenAvailable.signalAll();
@@ -90,7 +87,11 @@ public class TokenBucketRateLimiter {
     }
 
     /**
-     * Acquires a token, blocking until one is available or the cooldown period expires.
+     * Acquires a token, blocking until one is available.
+     * <p>
+     * When the bucket is empty the caller waits for the cooldown period, or for the next refill if
+     * that takes longer, before trying again.
+     * </p>
      *
      * @throws InterruptedException if the thread is interrupted while waiting
      */
@@ -106,8 +107,10 @@ public class TokenBucketRateLimiter {
                     }
                     return;
                 }
-                boolean tokenReceived = tokenAvailable.await(cooldownMillis, TimeUnit.MILLISECONDS);
-                if (!tokenReceived && cacheEnabled && shouldLog()) {
+                long waitNanos = Math.max(TimeUnit.MILLISECONDS.toNanos(cooldownMillis), nanosUntilNextRefill());
+                // An early wake-up is harmless: the loop re-checks for an available token.
+                long remainingNanos = tokenAvailable.awaitNanos(waitNanos);
+                if (remainingNanos <= 0 && cacheEnabled && shouldLog()) {
                     logger.debug("Cooldown period expired, retrying token acquisition");
                 }
             }
@@ -161,6 +164,14 @@ public class TokenBucketRateLimiter {
                 }
             }
         }
+    }
+
+    /**
+     * Returns how long until the next token is refilled, never less than one nanosecond.
+     */
+    private long nanosUntilNextRefill() {
+        long elapsedNanos = System.nanoTime() - lastRefillNanos.get();
+        return Math.max(refillIntervalNanos - elapsedNanos, 1);
     }
 
     /**

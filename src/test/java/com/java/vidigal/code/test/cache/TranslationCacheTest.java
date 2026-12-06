@@ -9,6 +9,8 @@ import org.junit.jupiter.api.Test;
 
 import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.time.Clock;
 import java.time.Instant;
 import java.time.ZoneId;
@@ -17,6 +19,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicReference;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -24,7 +27,7 @@ import static org.junit.jupiter.api.Assertions.*;
  * Unit tests for the {@link TranslationCache} class, verifying caching, eviction, thread safety,
  * and persistent storage functionality.
  * <p>
- * Designed for JDK 21, using a fixed {@link Clock} for deterministic time-based tests.
+ * Uses a fixed {@link Clock} for deterministic time-based tests.
  */
 class TranslationCacheTest {
 
@@ -47,11 +50,12 @@ class TranslationCacheTest {
     }
 
     /**
-     * Cleans up after each test by clearing the cache and deleting the persistent cache file.
+     * Cleans up after each test by clearing and closing the cache and deleting the persistent cache file.
      */
     @AfterEach
     void tearDown() {
         cache.clear();
+        cache.close();
         File cacheFile = new File(persistentCachePath);
         if (cacheFile.exists()) {
             assertTrue(cacheFile.delete(), "Failed to delete persistent cache file");
@@ -91,16 +95,17 @@ class TranslationCacheTest {
      */
     @Test
     void shouldEvictExpiredEntry() {
+        MutableClock clock = new MutableClock(Instant.now());
+        cache = new TranslationCache(100, 2, false, null, clock);
         TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "EN")));
         cache.put("Hello", "ES", null, response);
 
-        // Advance clock beyond TTL (100ms)
-        fixedClock = Clock.offset(fixedClock, java.time.Duration.ofMillis(101));
-        cache = new TranslationCache(100, 2, false, null, fixedClock);
+        clock.advanceMillis(100);
+        assertNotNull(cache.get("Hello", "ES", null), "An entry exactly at its TTL is still valid");
+        clock.advanceMillis(1);
 
-        TranslationResponse retrieved = cache.get("Hello", "ES", null);
-        assertNull(retrieved, "Expired response should be null");
-        assertEquals(0, cache.getCacheHits(), "Cache hits should be 0");
+        assertNull(cache.get("Hello", "ES", null), "Expired response should be null");
+        assertEquals(1, cache.getCacheHits(), "Cache hits should be 1");
         assertEquals(1, cache.getCacheMisses(), "Cache misses should be 1");
         assertEquals(0, cache.getCacheSize(), "Cache size should be 0");
     }
@@ -180,11 +185,9 @@ class TranslationCacheTest {
     /**
      * Tests persistent cache functionality by saving an entry to disk, creating a new cache instance,
      * and verifying that the entry is loaded correctly.
-     *
-     * @throws IOException if an I/O error occurs while reading the cache file.
      */
     @Test
-    void shouldPersistAndLoadCache() throws IOException {
+    void shouldPersistAndLoadCache() {
         cache = new TranslationCache(3_600_000, 2, true, persistentCachePath, fixedClock);
         TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "EN")));
         cache.put("Hello", "ES", null, response);
@@ -196,10 +199,12 @@ class TranslationCacheTest {
         // Create a new cache instance to simulate restart
         TranslationCache newCache = new TranslationCache(3_600_000, 2, true, persistentCachePath, fixedClock);
 
-        TranslationResponse retrieved = newCache.get("Hello", "ES", null);
-        assertNotNull(retrieved, "Retrieved response should not be null");
-        assertEquals("Hola", retrieved.getTranslations().get(0).getText(), "Retrieved text should match");
-        assertEquals(1, newCache.getCacheSize(), "New cache should contain one entry");
+        try (newCache) {
+            TranslationResponse retrieved = newCache.get("Hello", "ES", null);
+            assertNotNull(retrieved, "Retrieved response should not be null");
+            assertEquals("Hola", retrieved.getTranslations().get(0).getText(), "Retrieved text should match");
+            assertEquals(1, newCache.getCacheSize(), "New cache should contain one entry");
+        }
     }
 
     /**
@@ -215,5 +220,152 @@ class TranslationCacheTest {
         assertTrue(cacheFile.exists(), "Cache file should exist after put");
         cache.clear();
         assertFalse(cacheFile.exists(), "Cache file should be deleted after clear");
+    }
+
+    /**
+     * Tests that texts sharing a {@link String#hashCode()} never share a cache entry.
+     */
+    @Test
+    void shouldNotConfuseTextsWithEqualHashCodes() {
+        assertEquals("Aa".hashCode(), "BB".hashCode(), "Precondition: the texts collide");
+        cache.put("Aa", "ES", null, new TranslationResponse(List.of(new Translation("x", "EN"))));
+
+        assertNull(cache.get("BB", "ES", null), "A different text must be a miss");
+    }
+
+    /**
+     * Tests that the segmentation of a batch is part of the key, while language case is not.
+     */
+    @Test
+    void shouldKeyBySegmentsAndCaseInsensitiveLanguages() {
+        TranslationResponse response = new TranslationResponse(List.of(new Translation("x", "EN")));
+        cache.put(List.of("ab", "c"), "ES", "EN", response);
+
+        assertNull(cache.get(List.of("a", "bc"), "ES", "EN"), "Different segments must be a miss");
+        assertNull(cache.get(List.of("ab", "c"), "ES", null), "A different source language must be a miss");
+        assertNull(cache.get(List.of("ab", "c"), "FR", "EN"), "A different target language must be a miss");
+        assertSame(response, cache.get(List.of("ab", "c"), "es", "en"), "Language codes are case-insensitive");
+    }
+
+    /**
+     * Tests that an expired entry can still be read when TTL is explicitly ignored.
+     */
+    @Test
+    void shouldReturnExpiredEntryWhenTtlIsIgnored() {
+        MutableClock clock = new MutableClock(Instant.now());
+        cache = new TranslationCache(100, 2, false, null, clock);
+        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "EN")));
+        cache.put("Hello", "ES", null, response);
+
+        clock.advanceMillis(101);
+
+        assertSame(response, cache.get("Hello", "ES", null, true), "Ignoring TTL returns the stale entry");
+        assertNull(cache.get("Hello", "ES", null), "Honouring TTL expires the entry");
+        assertEquals(0, cache.getCacheSize(), "The expired entry is removed on lookup");
+    }
+
+    /**
+     * Tests that the background cleanup removes expired entries without any lookup.
+     *
+     * @throws InterruptedException if the test is interrupted while waiting for the cleanup.
+     */
+    @Test
+    void shouldRemoveExpiredEntriesInBackground() throws InterruptedException {
+        MutableClock clock = new MutableClock(Instant.now());
+        cache = new TranslationCache(100, 2, false, null, 20, clock);
+        cache.put("Hello", "ES", null, new TranslationResponse(List.of(new Translation("Hola", "EN"))));
+
+        clock.advanceMillis(101);
+
+        // Cleanup passes run one after another, so the second pass starting means the first one finished.
+        assertTrue(clock.awaitReadsFromOtherThreads(2), "The cleanup thread should run");
+        assertEquals(0, cache.getCacheSize(), "The cleanup thread should evict the expired entry");
+    }
+
+    /**
+     * Tests that the cache stays usable after being cleared and that closing is idempotent.
+     */
+    @Test
+    void shouldRemainUsableAfterClearAndCloseIdempotently() {
+        TranslationResponse response = new TranslationResponse(List.of(new Translation("Hola", "EN")));
+        cache.clear();
+        cache.put("Hello", "ES", null, response);
+
+        cache.close();
+        cache.close();
+
+        assertSame(response, cache.get("Hello", "ES", null));
+        assertEquals(2, cache.getMaxCacheSize());
+        assertEquals(1, cache.getAllCache().size());
+    }
+
+    /**
+     * Tests that a corrupt persistent cache file is ignored instead of preventing start-up.
+     *
+     * @throws IOException if the corrupt file cannot be written.
+     */
+    @Test
+    void shouldStartEmptyWhenPersistentCacheFileIsCorrupt() throws IOException {
+        Files.writeString(Path.of(persistentCachePath), "{not json");
+
+        cache = new TranslationCache(3_600_000, 2, true, persistentCachePath, fixedClock);
+
+        assertEquals(0, cache.getCacheSize());
+    }
+
+    /**
+     * Tests that invalid constructor arguments are rejected.
+     */
+    @Test
+    void shouldRejectInvalidArguments() {
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(-1, 2, false, null));
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(100, 0, false, null));
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(100, 2, true, " "));
+        assertThrows(IllegalArgumentException.class, () -> new TranslationCache(100, 2, false, null, 0, fixedClock));
+        assertThrows(NullPointerException.class, () -> new TranslationCache(100, 2, false, null, null));
+    }
+
+    /**
+     * A clock whose time only moves when the test says so.
+     */
+    private static final class MutableClock extends Clock {
+        private final AtomicReference<Instant> now;
+        private volatile CountDownLatch pendingReads = new CountDownLatch(0);
+        private volatile Thread observer;
+
+        private MutableClock(Instant start) {
+            this.now = new AtomicReference<>(start);
+        }
+
+        private void advanceMillis(long millis) {
+            now.updateAndGet(instant -> instant.plusMillis(millis));
+        }
+
+        /**
+         * Waits until threads other than the caller have read the time {@code reads} more times.
+         */
+        private boolean awaitReadsFromOtherThreads(int reads) throws InterruptedException {
+            observer = Thread.currentThread();
+            pendingReads = new CountDownLatch(reads);
+            return pendingReads.await(5, TimeUnit.SECONDS);
+        }
+
+        @Override
+        public ZoneId getZone() {
+            return ZoneId.of("UTC");
+        }
+
+        @Override
+        public Clock withZone(ZoneId zone) {
+            return this;
+        }
+
+        @Override
+        public Instant instant() {
+            if (Thread.currentThread() != observer) {
+                pendingReads.countDown();
+            }
+            return now.get();
+        }
     }
 }

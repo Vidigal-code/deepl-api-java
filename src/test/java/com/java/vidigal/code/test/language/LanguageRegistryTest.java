@@ -10,8 +10,11 @@ import org.junit.jupiter.api.extension.ExtendWith;
 import org.mockito.Mock;
 import org.mockito.junit.jupiter.MockitoExtension;
 
+import java.io.IOException;
 import java.net.http.HttpClient;
 import java.net.http.HttpResponse;
+import java.util.Locale;
+import java.util.concurrent.CompletableFuture;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -37,12 +40,6 @@ class LanguageRegistryTest {
      */
     @Mock
     private HttpClient mockHttpClient;
-
-    /**
-     * Mocked {@link ObjectMapper} used to simulate JSON processing.
-     */
-    @Mock
-    private ObjectMapper mockObjectMapper;
 
     /**
      * Mocked {@link HttpResponse} used to simulate HTTP responses from the DeepL API.
@@ -183,12 +180,12 @@ class LanguageRegistryTest {
          */
         @Test
         @DisplayName("should fetch and add new languages from API on success")
-        void shouldFetchAndAddNewLanguages() throws Exception {
+        void shouldFetchAndAddNewLanguages() {
             // Arrange
             String apiResponse = "[{\"language\":\"BG\",\"name\":\"Bulgarian\"}, {\"language\":\"ET\",\"name\":\"Estonian\"}]";
             doReturn(200).when(mockHttpResponse).statusCode();
             doReturn(apiResponse).when(mockHttpResponse).body();
-            doReturn(mockHttpResponse).when(mockHttpClient).send(any(), any());
+            doReturn(CompletableFuture.completedFuture(mockHttpResponse)).when(mockHttpClient).sendAsync(any(), any());
 
             assertFalse(registry.isSupported("BG"), "Language 'BG' should not be supported initially");
 
@@ -208,18 +205,18 @@ class LanguageRegistryTest {
          */
         @Test
         @DisplayName("should not fetch from API if already fetched")
-        void shouldNotFetchIfAlreadyFetched() throws Exception {
+        void shouldNotFetchIfAlreadyFetched() {
             // Arrange
             doReturn(200).when(mockHttpResponse).statusCode();
             doReturn("[]").when(mockHttpResponse).body();
-            doReturn(mockHttpResponse).when(mockHttpClient).send(any(), any());
+            doReturn(CompletableFuture.completedFuture(mockHttpResponse)).when(mockHttpClient).sendAsync(any(), any());
 
             // Act
             registry.fetchFromApi("http://mock.api", "mock-key").join();
             registry.fetchFromApi("http://mock.api", "mock-key").join(); // Second call
 
             // Assert
-            verify(mockHttpClient, times(1)).send(any(), any());
+            verify(mockHttpClient, times(1)).sendAsync(any(), any());
         }
 
         /**
@@ -227,19 +224,18 @@ class LanguageRegistryTest {
          */
         @Test
         @DisplayName("should allow retry fetching on API failure")
-        void shouldAllowRetryOnApiFailure() throws Exception {
+        void shouldAllowRetryOnApiFailure() {
             // Arrange
             HttpResponse<String> errorResponse = mock(HttpResponse.class);
             doReturn(500).when(errorResponse).statusCode();
-            doReturn("Error").when(errorResponse).body();
 
             HttpResponse<String> successResponse = mock(HttpResponse.class);
             doReturn(200).when(successResponse).statusCode();
             doReturn("[{\"language\":\"BG\",\"name\":\"Bulgarian\"}]").when(successResponse).body();
 
-            doReturn(errorResponse)
-                    .doReturn(successResponse)
-                    .when(mockHttpClient).send(any(), any());
+            doReturn(CompletableFuture.completedFuture(errorResponse))
+                    .doReturn(CompletableFuture.completedFuture(successResponse))
+                    .when(mockHttpClient).sendAsync(any(), any());
 
             // Act & Assert
             boolean firstResult = registry.fetchFromApi("http://mock.api", "mock-key").join();
@@ -252,7 +248,7 @@ class LanguageRegistryTest {
             assertTrue(registry.isSupported("bg"), "Language 'BG' should be supported after successful retry");
             assertTrue(registry.hasFetchedFromApi(), "API fetch flag should be true after success");
 
-            verify(mockHttpClient, times(2)).send(any(), any());
+            verify(mockHttpClient, times(2)).sendAsync(any(), any());
         }
 
         /**
@@ -260,11 +256,11 @@ class LanguageRegistryTest {
          */
         @Test
         @DisplayName("should allow manual reset of API fetch flag")
-        void shouldAllowManualResetOfApiFetchFlag() throws Exception {
+        void shouldAllowManualResetOfApiFetchFlag() {
             // Arrange
             doReturn(200).when(mockHttpResponse).statusCode();
             doReturn("[]").when(mockHttpResponse).body();
-            doReturn(mockHttpResponse).when(mockHttpClient).send(any(), any());
+            doReturn(CompletableFuture.completedFuture(mockHttpResponse)).when(mockHttpClient).sendAsync(any(), any());
 
             // Act
             registry.fetchFromApi("http://mock.api", "mock-key").join();
@@ -277,7 +273,91 @@ class LanguageRegistryTest {
             registry.fetchFromApi("http://mock.api", "mock-key").join();
 
             // Assert
-            verify(mockHttpClient, times(2)).send(any(), any());
+            verify(mockHttpClient, times(2)).sendAsync(any(), any());
+        }
+
+        /**
+         * Tests that a transport failure completes with {@code false} and allows a later retry.
+         */
+        @Test
+        @DisplayName("should report failure and allow retry when the request fails")
+        void shouldReportFailureWhenRequestFails() {
+            doReturn(CompletableFuture.failedFuture(new IOException("connection refused")))
+                    .when(mockHttpClient).sendAsync(any(), any());
+
+            assertFalse(registry.fetchFromApi("http://mock.api", "mock-key").join(), "Fetch should fail");
+            assertFalse(registry.hasFetchedFromApi(), "API fetch flag should be false after failure");
+        }
+
+        /**
+         * Tests that an unexpected response body completes with {@code false} instead of throwing.
+         */
+        @Test
+        @DisplayName("should report failure when the response is not the expected JSON")
+        void shouldReportFailureForMalformedResponse() {
+            doReturn(200).when(mockHttpResponse).statusCode();
+            doReturn("<html>").when(mockHttpResponse).body();
+            doReturn(CompletableFuture.completedFuture(mockHttpResponse)).when(mockHttpClient).sendAsync(any(), any());
+
+            assertFalse(registry.fetchFromApi("http://mock.api", "mock-key").join(), "Fetch should fail");
+            assertFalse(registry.hasFetchedFromApi(), "API fetch flag should be false after failure");
+        }
+
+        /**
+         * Tests that entries without a usable language code are skipped.
+         */
+        @Test
+        @DisplayName("should skip entries without a language code")
+        void shouldSkipEntriesWithoutLanguageCode() {
+            int initialCount = registry.getSupportedLanguageCount();
+            doReturn(200).when(mockHttpResponse).statusCode();
+            doReturn("[{\"name\":\"Nameless\"},{\"language\":\" \"},{\"language\":\"BG\",\"supports_formality\":false}]")
+                    .when(mockHttpResponse).body();
+            doReturn(CompletableFuture.completedFuture(mockHttpResponse)).when(mockHttpClient).sendAsync(any(), any());
+
+            assertTrue(registry.fetchFromApi("http://mock.api", "mock-key").join(), "Fetch should succeed");
+            assertEquals(initialCount + 1, registry.getSupportedLanguageCount(), "Only 'BG' should be added");
+        }
+
+        /**
+         * Tests that invalid arguments are rejected without marking the registry as fetched.
+         */
+        @Test
+        @DisplayName("should reject invalid arguments")
+        void shouldRejectInvalidArguments() {
+            assertThrows(IllegalArgumentException.class, () -> registry.fetchFromApi(null, "mock-key"));
+            assertThrows(IllegalArgumentException.class, () -> registry.fetchFromApi(" ", "mock-key"));
+            assertThrows(IllegalArgumentException.class, () -> registry.fetchFromApi("http://mock.api", null));
+            assertThrows(IllegalArgumentException.class, () -> registry.fetchFromApi("http://mock.api", ""));
+            assertThrows(IllegalArgumentException.class, () -> registry.fetchFromApi("not a url", "mock-key"));
+            assertFalse(registry.hasFetchedFromApi(), "API fetch flag should stay false");
+            verifyNoInteractions(mockHttpClient);
+        }
+    }
+
+    /**
+     * Nested test class for locale-independent handling of language codes.
+     */
+    @Nested
+    @DisplayName("Locale Independence")
+    class LocaleTests {
+
+        /**
+         * Tests that codes containing the letter I match under a Turkish default locale, whose
+         * lower-casing rules differ from the ones used for language codes.
+         */
+        @Test
+        @DisplayName("should match codes regardless of the default locale")
+        void shouldMatchCodesUnderTurkishLocale() {
+            Locale previous = Locale.getDefault();
+            Locale.setDefault(Locale.forLanguageTag("tr-TR"));
+            try {
+                assertTrue(registry.isSupported("ID"), "'ID' should match 'id'");
+                assertTrue(registry.isSupported("IT"), "'IT' should match 'it'");
+                assertTrue(registry.getAllSupportedLanguages().contains("id"), "Codes are stored in ROOT lower case");
+            } finally {
+                Locale.setDefault(previous);
+            }
         }
     }
 

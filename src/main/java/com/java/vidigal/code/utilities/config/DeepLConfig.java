@@ -1,8 +1,7 @@
 package com.java.vidigal.code.utilities.config;
 
-import org.slf4j.Logger;
-import org.slf4j.LoggerFactory;
-
+import java.util.Locale;
+import java.util.function.Consumer;
 import java.util.function.Function;
 
 /**
@@ -11,8 +10,8 @@ import java.util.function.Function;
  * <p>
  * This immutable class is constructed using the {@link DeepLConfigBuilder} and includes validation
  * to ensure required fields (e.g., API URL, auth key) are properly set. It supports features like
- * persistent caching, automatic thread shutdown, and configurable timeouts. The class uses SLF4J
- * for logging validation errors and is designed for use in the {@link com.java.vidigal.code.client.DeepLClientImpl}.
+ * persistent caching, automatic thread shutdown, and configurable timeouts. It is designed for use
+ * in the {@link com.java.vidigal.code.client.DeepLClientImpl}.
  * </p>
  *
  * @see DeepLConfigBuilder
@@ -20,11 +19,6 @@ import java.util.function.Function;
  * @since 1.0
  */
 public class DeepLConfig {
-
-    /**
-     * Logger for recording configuration validation errors.
-     */
-    private static final Logger logger = LoggerFactory.getLogger(DeepLConfig.class);
 
     /**
      * The DeepL API endpoint URL (e.g., "https://api.deepl.com/v2/translate").
@@ -67,9 +61,9 @@ public class DeepLConfig {
     private final boolean retryEnabled;
 
     /**
-     * Strategy for calculating retry delay intervals using exponential backoff.
+     * Strategy for calculating retry delay intervals.
      */
-    private final ExponentialBackoffStrategy retryStrategy;
+    private final RetryStrategy retryStrategy;
 
     /**
      * Flag indicating whether caching of translation responses is enabled.
@@ -110,8 +104,7 @@ public class DeepLConfig {
      * Constructs a new {@code DeepLConfig} using the provided builder.
      * <p>
      * Initializes all configuration fields and performs validation to ensure required fields are
-     * properly set. Validation errors are logged via SLF4J and result in an
-     * {@link IllegalArgumentException}.
+     * properly set. Validation errors result in an {@link IllegalArgumentException}.
      * </p>
      * <p>
      * Example:
@@ -216,69 +209,66 @@ public class DeepLConfig {
     public static DeepLConfig fromProperties() {
         DeepLConfigBuilder builder = DeepLConfig.builder();
 
-        // Helper method to get property or environment variable
-        Function<String, String> getProperty = key -> {
-            String prop = System.getProperty(key);
-            if (prop != null) return prop;
-            String envKey = key.replace(".", "_").toUpperCase();
-            return System.getenv(envKey);
-        };
-
-        // Load properties
-        String apiUrl = getProperty.apply("deepl.api.url");
-        if (apiUrl != null) builder.apiUrl(apiUrl);
-
-        String authKey = getProperty.apply("deepl.auth.key");
-        if (authKey != null) builder.authKey(authKey);
-
-        String connTimeout = getProperty.apply("deepl.connection.timeout");
-        if (connTimeout != null) builder.connectionTimeout(Integer.parseInt(connTimeout));
-
-        String socketTimeout = getProperty.apply("deepl.socket.timeout");
-        if (socketTimeout != null) builder.socketTimeout(Integer.parseInt(socketTimeout));
-
-        String maxReqPerSec = getProperty.apply("deepl.max.requests.per.second");
-        if (maxReqPerSec != null) builder.maxRequestsPerSecond(Integer.parseInt(maxReqPerSec));
-
-        String maxRetries = getProperty.apply("deepl.max.retries");
-        if (maxRetries != null) builder.maxRetries(Integer.parseInt(maxRetries));
-
-        String rateLimitCooldown = getProperty.apply("deepl.rate.limit.cooldown");
-        if (rateLimitCooldown != null) builder.rateLimitCooldown(Long.parseLong(rateLimitCooldown));
-
-        String retryEnabled = getProperty.apply("deepl.retry.enabled");
-        if (retryEnabled != null) builder.enableRetry(Boolean.parseBoolean(retryEnabled));
-
-        String cacheEnabled = getProperty.apply("deepl.cache.enabled");
-        if (cacheEnabled != null) builder.enableCache(Boolean.parseBoolean(cacheEnabled));
-
-        String persistentCacheEnabled = getProperty.apply("deepl.persistent.cache.enabled");
-        String persistentCachePath = getProperty.apply("deepl.persistent.cache.path");
-        if (persistentCacheEnabled != null) {
-            builder.enablePersistentCache(Boolean.parseBoolean(persistentCacheEnabled), persistentCachePath);
-        }
-
-        String closedThreadAuto = getProperty.apply("deepl.closed.thread.auto");
-        if (closedThreadAuto != null) builder.closedThreadAuto(Boolean.parseBoolean(closedThreadAuto));
-
-        String cacheTtlMillis = getProperty.apply("deepl.cache.ttl.millis");
-        if (cacheTtlMillis != null) builder.cacheTtlMillis(Long.parseLong(cacheTtlMillis));
-
-        String cleanupIntervalMillis = getProperty.apply("deepl.cleanup.interval.millis");
-        if (cleanupIntervalMillis != null) builder.cleanupIntervalMillis(Long.parseLong(cleanupIntervalMillis));
-
-        String trackInstances = getProperty.apply("deepl.track.instances");
-        if (trackInstances != null) builder.trackInstances(Boolean.parseBoolean(trackInstances));
+        applyString("deepl.api.url", builder::apiUrl);
+        applyString("deepl.auth.key", builder::authKey);
+        applyNumber("deepl.connection.timeout", Integer::parseInt, builder::connectionTimeout);
+        applyNumber("deepl.socket.timeout", Integer::parseInt, builder::socketTimeout);
+        applyNumber("deepl.max.requests.per.second", Integer::parseInt, builder::maxRequestsPerSecond);
+        applyNumber("deepl.max.retries", Integer::parseInt, builder::maxRetries);
+        applyNumber("deepl.rate.limit.cooldown", Long::parseLong, builder::rateLimitCooldown);
+        applyNumber("deepl.cache.ttl.millis", Long::parseLong, builder::cacheTtlMillis);
+        applyNumber("deepl.cleanup.interval.millis", Long::parseLong, builder::cleanupIntervalMillis);
+        applyBoolean("deepl.retry.enabled", builder::enableRetry);
+        applyBoolean("deepl.cache.enabled", builder::enableCache);
+        applyBoolean("deepl.closed.thread.auto", builder::closedThreadAuto);
+        applyBoolean("deepl.track.instances", builder::trackInstances);
+        applyBoolean("deepl.persistent.cache.enabled", enabled ->
+                builder.enablePersistentCache(enabled, resolve("deepl.persistent.cache.path")));
 
         return builder.build();
+    }
+
+    /**
+     * Resolves a configuration value from a system property or, failing that, from the matching
+     * environment variable (dots replaced by underscores, upper-cased).
+     *
+     * @param key the property key (e.g., {@code deepl.api.url})
+     * @return the configured value, or {@code null} if neither source defines it
+     */
+    private static String resolve(String key) {
+        String property = System.getProperty(key);
+        return property != null ? property : System.getenv(key.replace('.', '_').toUpperCase(Locale.ROOT));
+    }
+
+    private static void applyString(String key, Consumer<String> setter) {
+        String value = resolve(key);
+        if (value != null) {
+            setter.accept(value);
+        }
+    }
+
+    private static void applyBoolean(String key, Consumer<Boolean> setter) {
+        applyString(key, value -> setter.accept(Boolean.parseBoolean(value)));
+    }
+
+    private static <N extends Number> void applyNumber(String key, Function<String, N> parser, Consumer<N> setter) {
+        applyString(key, value -> {
+            N number;
+            try {
+                number = parser.apply(value.trim());
+            } catch (NumberFormatException e) {
+                throw new IllegalArgumentException("Configuration value for '" + key + "' must be a whole number", e);
+            }
+            setter.accept(number);
+        });
     }
 
     /**
      * Validates the configuration fields.
      * <p>
      * Ensures that required fields (e.g., auth key, API URL) are non-null and non-empty, and that
-     * numerical values (e.g., max requests, timeouts) are valid. Logs errors via SLF4J and throws
-     * an {@link IllegalArgumentException} if validation fails.
+     * numerical values (e.g., max requests, timeouts) are valid. Throws an
+     * {@link IllegalArgumentException} if validation fails.
      * </p>
      *
      * @throws IllegalArgumentException if any validation check fails.
@@ -286,31 +276,24 @@ public class DeepLConfig {
      */
     private void validate() {
         if (retryEnabled && retryStrategy == null) {
-            logger.error("Retry strategy must be specified when retries are enabled");
             throw new IllegalArgumentException("Retry strategy must be specified when retries are enabled");
         }
         if (authKey == null || authKey.isBlank()) {
-            logger.error("DeepL auth key is null or empty");
             throw new IllegalArgumentException("DeepL auth key cannot be null or empty");
         }
         if (apiUrl == null || apiUrl.isBlank()) {
-            logger.error("DeepL API URL is null or empty");
             throw new IllegalArgumentException("DeepL API URL cannot be null or empty");
         }
         if (maxRequestsPerSecond <= 0) {
-            logger.error("Max requests per second must be positive");
             throw new IllegalArgumentException("Max requests per second must be positive");
         }
         if (cacheTtlMillis < 0) {
-            logger.error("Cache TTL must be non-negative");
             throw new IllegalArgumentException("Cache TTL must be non-negative");
         }
         if (persistentCacheEnabled && (persistentCachePath == null || persistentCachePath.isBlank())) {
-            logger.error("Persistent cache path must be specified");
             throw new IllegalArgumentException("Persistent cache path cannot be null or empty");
         }
         if (cacheEnabled && cleanupIntervalMillis <= 0) {
-            logger.error("Cleanup interval must be positive when cache is enabled");
             throw new IllegalArgumentException("Cleanup interval must be positive");
         }
     }
@@ -336,7 +319,7 @@ public class DeepLConfig {
     }
 
     /**
-     * Returns the認証 key for accessing the DeepL API.
+     * Returns the authentication key for accessing the DeepL API.
      *
      * @return The authentication key.
      * @since 1.0
@@ -408,11 +391,11 @@ public class DeepLConfig {
     /**
      * Returns the retry strategy used when retry is enabled.
      *
-     * @return The {@link ExponentialBackoffStrategy} for retry delays, or {@code null} if retries are disabled.
+     * @return The {@link RetryStrategy} for retry delays.
      * @see ExponentialBackoffStrategy
      * @since 1.0
      */
-    public ExponentialBackoffStrategy getRetryStrategy() {
+    public RetryStrategy getRetryStrategy() {
         return retryStrategy;
     }
 

@@ -24,10 +24,10 @@ The library is organized into modular packages, each handling specific functiona
 - **Language Validation**: Validates source and target languages against a dynamic registry that can be updated from the DeepL API.
 - **High-Performance Caching**: Thread-safe cache with configurable TTL, highly efficient **O(1) LRU eviction**, and optional persistent storage using JSON.
 - **Rate Limiting**: A robust token bucket algorithm to enforce API request limits and prevent `429` errors.
-- **Retry Mechanism**: Automatic retries for transient errors (HTTP 429, 500, 502, 503) with configurable exponential backoff.
+- **Retry Mechanism**: Automatic retries for transient errors (HTTP 429, 500, 502, 503, 504 and network failures) with configurable exponential backoff, for both synchronous and asynchronous calls.
 - **Circuit Breaker**: Protects your application from repeated failures by temporarily halting requests to an unhealthy API.
 - **Detailed Monitoring**: Tracks request success/failure counts, average latency, cache hits/misses, and error types for operational insights.
-- **Graceful Resource Management**: Ensures proper cleanup of HTTP connections, thread pools, and cache cleanup threads via `shutdown()`.
+- **Graceful Resource Management**: Ensures proper cleanup of HTTP connections, thread pools, and cache cleanup threads via `shutdown()` or try-with-resources (`DeepLPlugin` is `AutoCloseable`).
 - **Flexible Configuration**: Extensive options for timeouts, retries, caching, and rate limiting, configurable via a fluent builder or external properties.
 - **Clear Exception Handling**: A modular exception hierarchy with `DeepLException` and `DeepLApiException` for client and API errors.
 - **Comprehensive Documentation**: Javadoc for all public methods in `DeepLPlugin` to enhance IDE usability and developer experience.
@@ -42,7 +42,7 @@ The library is organized into modular packages, each handling specific functiona
   - `translateTextAsync(String text, String targetLang)`: Translates a single text asynchronously.
   - `translateBatch(List<String> texts, String targetLang, String sourceLang)`: Translates a batch of texts synchronously.
   - `translateBatchAsync(List<String> texts, String targetLang, String sourceLang)`: Translates a batch of texts asynchronously.
-  - `shutdown()`: Closes all underlying resources (HTTP client, thread pools, cache cleanup threads).
+  - `shutdown()` / `close()`: Closes all underlying resources (HTTP client, thread pools, cache cleanup threads).
   - **Javadoc**: Fully documented for developer convenience.
 
 ### DeepLClient and DeepLClientImpl
@@ -93,7 +93,7 @@ The library is organized into modular packages, each handling specific functiona
 
 ### Exception Handling
 
-- **DeepLException**: Base exception for client-side errors (e.g., configuration issues, interruptions).
+- **DeepLException**: Base exception for translation failures (e.g., network errors, interruptions, unsupported languages, an open circuit breaker). It is the only checked exception thrown by the translation methods; asynchronous methods complete exceptionally with it as the cause.
 - **DeepLApiException**: Handles API-specific errors and includes the HTTP status code.
 - **Package**: `com.java.vidigal.code.exception` for modularity.
 
@@ -105,127 +105,30 @@ The library is organized into modular packages, each handling specific functiona
 - **Dependencies**:
   - Jackson (`com.fasterxml.jackson.core`) for JSON processing.
   - SLF4J (`org.slf4j`) for logging.
-  - JUnit 5 and Mockito for testing.
-- **Environment Variable**: Set `DEEPL_API_KEY` to run the integration tests.
+  - JUnit and Mockito for testing.
 
 ### Maven Dependencies
 
 Add the following to your `pom.xml`:
 
 ```xml
-<?xml version="1.0" encoding="UTF-8"?>
-<project xmlns="http://maven.apache.org/POM/4.0.0"
-         xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
-         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
-  <modelVersion>4.0.0</modelVersion>
-
-  <groupId>com.java.vidigal.code</groupId>
-  <artifactId>deepl-api-java</artifactId>
-  <version>1.0</version>
-
-  <properties>
-    <maven.compiler.source>21</maven.compiler.source>
-    <maven.compiler.target>21</maven.compiler.target>
-    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
-  </properties>
-
-  <build>
-    <plugins>
-      <plugin>
-        <groupId>org.apache.maven.plugins</groupId>
-        <artifactId>maven-surefire-plugin</artifactId>
-        <version>3.2.5</version>
-        <configuration>
-          <argLine>-XX:+EnableDynamicAgentLoading</argLine>
-          <excludes>
-          </excludes>
-        </configuration>
-      </plugin>
-      <plugin>
-        <groupId>org.jacoco</groupId>
-        <artifactId>jacoco-maven-plugin</artifactId>
-        <version>0.8.12</version>
-        <executions>
-          <execution>
-            <goals>
-              <goal>prepare-agent</goal>
-            </goals>
-          </execution>
-          <execution>
-            <id>report</id>
-            <phase>test</phase>
-            <goals>
-              <goal>report</goal>
-            </goals>
-          </execution>
-        </executions>
-      </plugin>
-    </plugins>
-  </build>
-
-  <profiles>
-    <profile>
-      <id>integration-tests</id>
-      <build>
-        <plugins>
-          <plugin>
-            <groupId>org.apache.maven.plugins</groupId>
-            <artifactId>maven-surefire-plugin</artifactId>
-            <configuration>
-              <excludes>
-                <!-- No excludes for integration tests -->
-              </excludes>
-            </configuration>
-          </plugin>
-        </plugins>
-      </build>
-    </profile>
-  </profiles>
-
-  <dependencies>
-    <!-- Jackson for JSON -->
-    <dependency>
-      <groupId>com.fasterxml.jackson.core</groupId>
-      <artifactId>jackson-databind</artifactId>
-      <version>2.17.2</version>
-    </dependency>
-    <!-- SLF4J API -->
-    <dependency>
-      <groupId>org.slf4j</groupId>
-      <artifactId>slf4j-api</artifactId>
-      <version>2.0.9</version>
-    </dependency>
-    <!-- SLF4J Simple Binding (for test execution) -->
-    <dependency>
-      <groupId>org.slf4j</groupId>
-      <artifactId>slf4j-simple</artifactId>
-      <version>2.0.9</version>
-      <scope>test</scope>
-    </dependency>
-    <!-- JUnit 5 -->
-    <dependency>
-      <groupId>org.junit.jupiter</groupId>
-      <artifactId>junit-jupiter</artifactId>
-      <version>5.10.2</version>
-      <scope>test</scope>
-    </dependency>
-    <!-- Mockito for mocking -->
-    <dependency>
-      <groupId>org.mockito</groupId>
-      <artifactId>mockito-core</artifactId>
-      <version>5.12.0</version>
-      <scope>test</scope>
-    </dependency>
-    <!-- Mockito JUnit 5 extension -->
-    <dependency>
-      <groupId>org.mockito</groupId>
-      <artifactId>mockito-junit-jupiter</artifactId>
-      <version>5.12.0</version>
-      <scope>test</scope>
-    </dependency>
-  </dependencies>
-</project>
+<dependencies>
+  <dependency>
+    <groupId>com.fasterxml.jackson.core</groupId>
+    <artifactId>jackson-databind</artifactId>
+    <version>2.23.0</version>
+  </dependency>
+  <dependency>
+    <groupId>org.slf4j</groupId>
+    <artifactId>slf4j-api</artifactId>
+    <version>2.0.20</version>
+  </dependency>
+</dependencies>
 ```
+
+The complete build, including the test dependencies (JUnit, Mockito) and the JaCoCo coverage report,
+is defined in [`pom.xml`](pom.xml). The library only depends on the SLF4J API: add the SLF4J binding
+of your choice (Logback, Log4j 2, `slf4j-simple`, ...) to see its logs.
 
 ### DeepL API Key
 
@@ -239,43 +142,39 @@ Obtain an API key from [DeepL](https://www.deepl.com/pro-api). The library suppo
 ### Basic Translation
 
 ```java
-// Remember to call shutdown() when you are done.
-DeepLPlugin plugin = new DeepLPlugin("https://api-free.deepl.com/v2/translate", "YOUR_API_KEY:fx");
-try {
+// Keep the key out of your source code, e.g. in an environment variable.
+String authKey = System.getenv("DEEPL_AUTH_KEY");
+
+// try-with-resources calls shutdown() for you.
+try (DeepLPlugin plugin = new DeepLPlugin("https://api-free.deepl.com/v2/translate", authKey)) {
     String result = plugin.translateText("Hello, world!", "FR");
     System.out.println(result); // Output: Bonjour, le monde !
-} catch (DeepLException | InterruptedException e) {
+} catch (DeepLException e) {
     e.printStackTrace();
-} finally {
-    plugin.shutdown();
 }
 ```
 
 ### Asynchronous Translation
 
 ```java
-DeepLPlugin plugin = new DeepLPlugin("https://api-free.deepl.com/v2/translate", "YOUR_API_KEY:fx");
-try {
+try (DeepLPlugin plugin = new DeepLPlugin("https://api-free.deepl.com/v2/translate", authKey)) {
     plugin.translateTextAsync("Hello, world!", "FR")
         .thenAccept(result -> System.out.println(result)) // Output: Bonjour, le monde !
         .join(); // Wait for the async task to complete
-} finally {
-    plugin.shutdown();
+} catch (DeepLException e) {
+    e.printStackTrace(); // invalid arguments or unsupported language
 }
 ```
 
 ### Batch Translation
 
 ```java
-DeepLPlugin plugin = new DeepLPlugin("https://api-free.deepl.com/v2/translate", "YOUR_API_KEY:fx");
-try {
+try (DeepLPlugin plugin = new DeepLPlugin("https://api-free.deepl.com/v2/translate", authKey)) {
     List<String> texts = List.of("Hello", "World");
     List<String> results = plugin.translateBatch(texts, "ES", "EN");
     System.out.println(results); // Output: [Hola, Mundo]
-} catch (DeepLException | InterruptedException e) {
+} catch (DeepLException e) {
     e.printStackTrace();
-} finally {
-    plugin.shutdown();
 }
 ```
 
@@ -284,7 +183,7 @@ try {
 ```java
 DeepLConfig config = DeepLConfig.builder()
     .apiUrl("https://api.deepl.com/v2/translate")
-    .authKey("YOUR_API_KEY:fx")
+    .authKey(System.getenv("DEEPL_AUTH_KEY"))
     .connectionTimeout(5000)
     .socketTimeout(10000)
     .maxRequestsPerSecond(10)
@@ -330,28 +229,34 @@ The library includes a comprehensive test suite under `src/test/java/com/java/vi
 
 ### Running Tests
 
-- **Unit Tests** (fast, no network required):
+- **Tests** (no network or API key required; the HTTP transport is replaced by a test double):
   ```bash
   mvn test
   ```
 
-- **Integration Tests** (requires a live API key):
+- **Tests with coverage report** (written to `target/site/jacoco/index.html`):
   ```bash
-  # Set your API key first
-  export DEEPL_API_KEY="your-api-key:fx"
-  mvn test -Pintegration-tests
+  mvn verify
   ```
+
+- **Static analysis** against a SonarQube server (token read from the `SONAR_TOKEN` environment variable):
+  ```bash
+  mvn verify sonar:sonar -Dsonar.host.url=http://localhost:9000 -Dsonar.projectKey=deepl-api-java
+  ```
+
+- **Live example**: `DeepLPluginExample` calls the real API using the `DEEPL_AUTH_KEY` environment variable.
 
 ## Configuration Options
 
 | Option                  | Description                                            | Default                |
 |-------------------------|--------------------------------------------------------|------------------------|
-| `apiUrl`                | LibreTranslate API endpoint URL                        | None (required)        |
-| `apiKey`                | API authentication key                                 | None (required)        |
+| `apiUrl`                | DeepL API endpoint URL (absolute http/https URL)       | None (required)        |
+| `authKey`               | API authentication key                                 | None (required)        |
 | `connectionTimeout`     | HTTP connection timeout (ms)                           | 5000                   |
 | `socketTimeout`         | HTTP socket timeout (ms)                               | 10000                  |
 | `maxRequestsPerSecond`  | Maximum API requests per second for rate limiting      | 10                     |
 | `maxRetries`            | Maximum retry attempts for transient errors            | 3                      |
+| `retryStrategy`         | Delay between retries (any `RetryStrategy`)            | Exponential, 1s to 30s |
 | `rateLimitCooldown`     | Rate limiter cooldown period (ms)                      | 5000                   |
 | `enableRetry`           | Enable/disable retries for transient errors            | true                   |
 | `closedThreadAuto`      | To enable auto-closure                                 | false                  |
@@ -382,7 +287,9 @@ if (stats != null) {
 
 ## Notes
 
-- **Shutdown**: **Always call `plugin.shutdown()`** to release resources like thread pools and prevent memory leaks, especially in long-running applications.
+- **Shutdown**: **Always call `plugin.shutdown()`** (or use try-with-resources) to release resources like thread pools and prevent memory leaks, especially in long-running applications.
+- **Cache**: `clearCache()` empties the cache but keeps it working; its cleanup thread is stopped by `shutdown()`.
+- **Logging**: The library logs through the SLF4J API and ships no logging configuration, so it never overrides your application's setup.
 - **Virtual Threads**: The use of Java 21 virtual threads makes this library highly scalable for I/O-bound tasks like API calls.
 - **Persistent Cache**: JSON is used for human readability. For extreme performance scenarios, the cache implementation can be extended to support binary formats like Protocol Buffers.
 
